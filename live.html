@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Live Auction — KCL</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" />
+  <link rel="preconnect" href="https://oaznjrsrkrxnsvqdrsxb.supabase.co" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
+  <noscript><link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" /></noscript>
+  <link rel="stylesheet" href="styles.css?v=4" />
+  <script>try{var __s=JSON.parse(localStorage.getItem("kclwind_session")||"null");if(!__s||__s.role!=="owner")document.documentElement.classList.add("no-owner-links")}catch(e){document.documentElement.classList.add("no-owner-links")}</script>
+</head>
+<body>
+  <div id="celebration-layer" class="celebration-layer" role="region" aria-label="Match celebration" aria-hidden="true"></div>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="index.html" style="text-decoration:none;color:inherit">
+        <img class="brand-logo brand-logo-img" src="img/logo.jpeg" alt="KCL" />
+        <div>
+          <h1 class="brand-name">KCL</h1>
+          <p class="brand-tag">Cricket Auction Portal</p>
+        </div>
+      </a>
+      <input class="mobile-nav-check" id="mobile-nav-toggle" type="checkbox" aria-label="Toggle navigation menu" />
+      <label class="mobile-nav-toggle" for="mobile-nav-toggle" aria-hidden="true">
+        <span></span><span></span><span></span>
+      </label>
+      <nav class="nav">
+        <a href="index.html">Home</a>
+        <a href="tournament.html">Tournament</a>
+        <a href="auction.html">Auction</a>
+        <a href="matches.html">Matches</a>
+        <a href="standings.html">Standings</a>
+        <a href="my-auction.html">My Auction</a>
+        <a href="teams.html">Teams</a>
+        <a href="players.html">Players</a>
+        <a href="links.html">Links</a>
+        <a href="notes.html">Notes</a>
+      </nav>
+      <label class="mobile-nav-backdrop" for="mobile-nav-toggle" aria-label="Close navigation menu"></label>
+    </div>
+  </header>
+
+  <aside class="required-runs-tracker" data-required-runs-mode="live" aria-label="Required runs chase tracker" hidden aria-live="polite">
+    <div class="required-runs-heading">
+      <span class="required-runs-main" data-required-runs-main></span>
+      <button class="required-runs-toggle" type="button" aria-label="Collapse chase tracker" aria-expanded="true">⌄</button>
+    </div>
+    <div class="required-runs-details">
+      <div class="required-runs-detail" data-required-runs-target></div>
+      <div class="required-runs-detail" data-required-runs-rate></div>
+      <div class="required-runs-detail" data-required-runs-wickets></div>
+    </div>
+  </aside>
+
+  <main class="container">
+    <h1 class="page-title" id="live-auction-name">Live Auction</h1>
+    <section class="card">
+      <div class="section-head">
+        <h2>Live Auction</h2>
+        <div class="scorecard-header-actions">
+          <span class="live-badge">● LIVE</span>
+          <button type="button" class="celebration-sound-toggle" data-celebration-sound="live"
+            data-muted="true" aria-label="Unmute celebration sound" title="Unmute celebration sound" aria-pressed="true">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M3 9v6h4l5 4V5L7 9H3z" fill="currentColor"/>
+              <path class="sound-waves" d="M16 9a5 5 0 0 1 0 6m2-9a9 9 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+              <path class="sound-slash" d="m16 9 5 6m0-6-5 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div id="auction-view" class="detail-grid">
+        <div class="detail"><span class="label">Auction Name</span><span class="value" data-field="name">—</span></div>
+        <div class="detail"><span class="label">Date &amp; Time</span><span class="value" data-field="datetime">—</span></div>
+        <div class="detail"><span class="label">Associated Tournament</span><span class="value" data-field="tournament">—</span></div>
+      </div>
+      <div class="auction-controls">
+        <button id="enter-auction" class="btn btn-live hidden">▶ Enter Auction</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-head"><h2>Teams</h2></div>
+      <div id="teams-list" class="item-list"></div>
+    </section>
+
+    <section class="card">
+      <div class="section-head"><h2>Players</h2></div>
+      <div id="players-list" class="item-list"></div>
+    </section>
+
+    <!-- Read-only mirrored auction stage (owners & audience) -->
+    <div id="auction-overlay" class="auction-overlay hidden">
+      <div class="auction-stage">
+        <div class="stage-layout">
+          <div class="stage-main">
+            <div class="stage-top">
+              <span class="live-badge">● LIVE</span>
+              <span id="ao-counter" class="stage-counter"></span>
+            </div>
+            <div class="player-photo-wrap">
+              <img id="ao-photo" class="player-photo" alt="Player" />
+            </div>
+            <h2 id="ao-name" class="stage-name">—</h2>
+            <div id="ao-details" class="stage-details"></div>
+            <div id="ao-confetti" class="confetti-layer hidden"></div>
+          </div>
+          <aside class="squad-panel">
+            <div class="squad-head">
+              <span class="squad-title">Team Squad</span>
+              <select id="ao-squad-team" class="squad-team-select"></select>
+            </div>
+            <div class="squad-table-wrap">
+              <table class="squad-table">
+                <thead>
+                  <tr><th>#</th><th>Player Name</th><th>Type</th><th>Price</th></tr>
+                </thead>
+                <tbody id="ao-squad-body"></tbody>
+              </table>
+            </div>
+            <div class="squad-foot">
+              <span id="ao-squad-purse"></span>
+              <span id="ao-squad-count"></span>
+            </div>
+          </aside>
+        </div>
+      </div>
+      <div id="ao-message" class="ao-message hidden"></div>
+      <button id="ao-exit" class="exit-auction-btn" title="Exit auction view">✕ Exit</button>
+      <button id="ao-rejoin" class="rejoin-btn hidden">● Watch Live</button>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <p>© <span id="year"></span> KCL Cricket Auction. All rights reserved.</p>
+    </div>
+  </footer>
+
+  <script src="app.js?v=4"></script>
+</body>
+</html>

@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://oaznjrsrkrxnsvqdrsxb.supabase.co" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <noscript><link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" /></noscript>
-  <link rel="stylesheet" href="styles.css?v=4" />
+  <link rel="stylesheet" href="styles.css?v=5" />
   <script>try{var __s=JSON.parse(localStorage.getItem("kclwind_session")||"null");if(!__s||__s.role!=="owner")document.documentElement.classList.add("no-owner-links")}catch(e){document.documentElement.classList.add("no-owner-links")}</script>
 </head>
 <body>
@@ -52,6 +52,15 @@
           <button type="button" class="btn btn-edit" id="refresh-registrations">Refresh</button>
         </div>
       </div>
+      <div class="registration-settings-control">
+        <span class="registration-settings-label">Registration:</span>
+        <label class="registration-switch">
+          <input id="registration-open-toggle" type="checkbox" role="switch" aria-label="Toggle public player registration" disabled />
+          <span class="registration-switch-track" aria-hidden="true"></span>
+        </label>
+        <span id="registration-status-badge" class="registration-status-badge is-unknown">Loading…</span>
+      </div>
+      <p id="registration-settings-message" class="registration-settings-message hidden" aria-live="polite"></p>
       <div class="registration-share">
         <label for="registration-share-link">Registration link</label>
         <div class="registration-share-row">
@@ -111,6 +120,6 @@
     </div>
   </footer>
 
-  <script src="app.js?v=4"></script>
+  <script src="app.js?v=5"></script>
 </body>
 </html>

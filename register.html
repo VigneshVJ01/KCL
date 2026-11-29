@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=6" />
+  <link rel="stylesheet" href="styles.css?v=7" />
 </head>
 <body class="public-registration-body">
   <main class="public-registration-page">
@@ -17,7 +17,7 @@
         <h1>K.C.L Player Registration</h1>
       </header>
 
-      <section class="public-registration-card">
+      <section id="registration-form-card" class="public-registration-card">
         <form id="public-registration-form" novalidate>
           <label class="public-registration-field">
             Player name
@@ -45,13 +45,15 @@
           </div>
 
           <button id="registration-submit" type="submit" class="btn btn-primary public-registration-submit">Register player</button>
-          <aside class="public-registration-note" aria-label="Tournament details">
-            <p><strong>Match Date :-</strong> 27th Dec 2027</p>
-            <p><strong>Venue :-</strong> K.I.A.D.B Ground</p>
-            <p><strong>Time :-</strong> 8 AM</p>
-            <p><strong>Registration fees for this Tournament :-</strong> 300 rs</p>
-          </aside>
         </form>
+      </section>
+      <section id="registration-closed" class="public-registration-closed hidden" aria-labelledby="registration-closed-title">
+        <h2 id="registration-closed-title">Registration is closed</h2>
+        <p>Thank you for your interest.</p>
+      </section>
+      <section class="public-registration-details" aria-labelledby="tournament-details-title">
+        <h2 id="tournament-details-title">Tournament Details</h2>
+        <div id="tournament-details-list" class="public-registration-details-list"></div>
       </section>
       <p id="registration-message" class="public-registration-toast hidden" role="status" aria-live="polite"></p>
     </div>
@@ -60,6 +62,13 @@
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script>
     (() => {
+      const TOURNAMENT_DETAILS = [
+        { icon: "📅", label: "Match Date :-", value: "27th Dec 2027" },
+        { icon: "📍", label: "Venue :-", value: "K.I.A.D.B Ground" },
+        { icon: "🕗", label: "Time :-", value: "8 AM" },
+        { icon: "₹", label: "Registration fees for this Tournament :-", value: "300 rs" },
+        { icon: "🔨", label: "Auction Date :-", value: "13th Dec 2027" }
+      ];
       const SUPABASE_CONFIG = {
         url: "https://oaznjrsrkrxnsvqdrsxb.supabase.co",
         anonKey: "sb_publishable_tjNBTZUXSrpIvF1ZA2jYCw_z-Jm7nk7"
@@ -71,6 +80,9 @@
       const preview = document.getElementById("registration-photo-preview");
       const submitButton = document.getElementById("registration-submit");
       const message = document.getElementById("registration-message");
+      const registrationFormCard = document.getElementById("registration-form-card");
+      const registrationClosedCard = document.getElementById("registration-closed");
+      const tournamentDetailsList = document.getElementById("tournament-details-list");
       const honeypot = form.elements.website;
       let selectedRole = "";
       let photoDataUrl = "";
@@ -94,6 +106,66 @@
           message.classList.add("hidden");
         }, 4500);
       }
+
+      function renderTournamentDetails() {
+        TOURNAMENT_DETAILS.forEach(detail => {
+          const row = document.createElement("div");
+          row.className = "public-registration-detail-row";
+          const icon = document.createElement("span");
+          icon.className = "public-registration-detail-icon";
+          icon.setAttribute("aria-hidden", "true");
+          icon.textContent = detail.icon;
+          const label = document.createElement("span");
+          label.className = "public-registration-detail-label";
+          label.textContent = detail.label;
+          const value = document.createElement("span");
+          value.className = "public-registration-detail-value";
+          value.textContent = detail.value;
+          row.append(icon, label, value);
+          tournamentDetailsList.appendChild(row);
+        });
+      }
+
+      function setRegistrationClosed(isClosed) {
+        registrationFormCard.classList.toggle("hidden", isClosed);
+        registrationClosedCard.classList.toggle("hidden", !isClosed);
+        if (isClosed) showMessage("", "");
+      }
+
+      function getSbClient() {
+        if (!sbClient && window.supabase) {
+          sbClient = window.supabase.createClient(SUPABASE_CONFIG.url, SUPABASE_CONFIG.anonKey);
+        }
+        return sbClient;
+      }
+
+      async function readRegistrationOpen() {
+        try {
+          const client = getSbClient();
+          if (!client) return null;
+          const { data, error } = await client.from("registration_settings")
+            .select("is_open")
+            .eq("id", 1)
+            .maybeSingle();
+          if (error) throw error;
+          if (!data || typeof data.is_open !== "boolean") return null;
+          return data.is_open;
+        } catch (error) {
+          console.warn("Could not check registration status; keeping the form available.", error);
+          return null;
+        }
+      }
+
+      function isRegistrationClosedError(error) {
+        const details = [error && error.message, error && error.details, error && error.hint]
+          .filter(Boolean).join(" ").toLowerCase();
+        return details.includes("registration") && details.includes("closed");
+      }
+
+      renderTournamentDetails();
+      readRegistrationOpen().then(isOpen => {
+        if (isOpen === false) setRegistrationClosed(true);
+      });
 
       function selectRole(role) {
         selectedRole = role;
@@ -202,8 +274,8 @@
         submitButton.textContent = "Saving…";
         showMessage("", "");
         try {
-          if (!sbClient) sbClient = window.supabase.createClient(SUPABASE_CONFIG.url, SUPABASE_CONFIG.anonKey);
-          const { error } = await sbClient.from("player_registrations").insert({
+          const client = getSbClient();
+          const { error } = await client.from("player_registrations").insert({
             name,
             role: selectedRole,
             photo: photoDataUrl,
@@ -220,8 +292,14 @@
           showMessage("Registered! Add another player", "success");
           nameInput.focus();
         } catch (error) {
-          saveFailed = true;
-          showMessage(`Could not save registration: ${error.message || "Please retry."}`, "error");
+          const isClosed = isRegistrationClosedError(error) || await readRegistrationOpen() === false;
+          if (isClosed) {
+            saveFailed = false;
+            setRegistrationClosed(true);
+          } else {
+            saveFailed = true;
+            showMessage(`Could not save registration: ${error.message || "Please retry."}`, "error");
+          }
         } finally {
           submitButton.disabled = false;
           submitButton.textContent = saveFailed ? "Retry" : "Register player";

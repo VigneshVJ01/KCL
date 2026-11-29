@@ -4041,6 +4041,9 @@ function initializePlayerRegistrationReview() {
   const messageEl = document.getElementById("registration-message");
   const refreshButton = document.getElementById("refresh-registrations");
   const approveAllButton = document.getElementById("approve-all-registrations");
+  const registrationToggle = document.getElementById("registration-open-toggle");
+  const registrationStatusBadge = document.getElementById("registration-status-badge");
+  const registrationSettingsMessage = document.getElementById("registration-settings-message");
   const linkInput = document.getElementById("registration-share-link");
   const copyButton = document.getElementById("copy-registration-link");
   const roles = ["Batsman", "Bowler", "Wicket-Keeper", "All-Rounder"];
@@ -4048,6 +4051,8 @@ function initializePlayerRegistrationReview() {
   const addedPlayers = new Map();
   let registrations = [];
   let reviewBusy = false;
+  let registrationSettingsBusy = false;
+  let registrationIsOpen = null;
 
   section.classList.remove("hidden");
   linkInput.value = new URL("register.html", window.location.href).href;
@@ -4059,9 +4064,15 @@ function initializePlayerRegistrationReview() {
     messageEl.textContent = text;
     messageEl.className = `registration-message${kind ? ` is-${kind}` : ""}`;
   };
+  const setRegistrationSettingsMessage = (text, kind = "") => {
+    registrationSettingsMessage.textContent = text;
+    registrationSettingsMessage.className =
+      `registration-settings-message${text ? ` is-${kind || "info"}` : " hidden"}`;
+  };
   const updateControls = () => {
     refreshButton.disabled = reviewBusy;
     approveAllButton.disabled = reviewBusy || registrations.length === 0;
+    registrationToggle.disabled = reviewBusy || registrationSettingsBusy || registrationIsOpen === null;
     listEl.querySelectorAll("button").forEach(button => {
       const card = button.closest("[data-registration-id]");
       const id = card && card.dataset.registrationId;
@@ -4070,6 +4081,54 @@ function initializePlayerRegistrationReview() {
         (addedPlayers.has(id) && (action === "edit" || action === "reject"));
     });
   };
+
+  function renderRegistrationSettings() {
+    const isOpen = registrationIsOpen === true;
+    registrationToggle.checked = isOpen;
+    registrationToggle.setAttribute("aria-checked", String(isOpen));
+    if (registrationIsOpen === null) {
+      registrationStatusBadge.textContent = "Unavailable";
+      registrationStatusBadge.className = "registration-status-badge is-unknown";
+      return;
+    }
+    registrationStatusBadge.textContent = isOpen ? "Open" : "Closed";
+    registrationStatusBadge.className = `registration-status-badge ${isOpen ? "is-open" : "is-closed"}`;
+  }
+
+  async function refreshRegistrationSettings(showError = true) {
+    if (!sbClient) {
+      registrationIsOpen = null;
+      renderRegistrationSettings();
+      if (showError) {
+        setRegistrationSettingsMessage("Supabase is unavailable; registration status could not be loaded.", "error");
+      }
+      updateControls();
+      return false;
+    }
+    try {
+      const { data, error } = await sbClient.from("registration_settings")
+        .select("is_open")
+        .eq("id", 1)
+        .maybeSingle();
+      if (error) throw error;
+      if (!data || typeof data.is_open !== "boolean") {
+        throw new Error("The registration setting is missing or invalid.");
+      }
+      registrationIsOpen = data.is_open;
+      renderRegistrationSettings();
+      setRegistrationSettingsMessage("");
+      return true;
+    } catch (error) {
+      registrationIsOpen = null;
+      renderRegistrationSettings();
+      if (showError) {
+        setRegistrationSettingsMessage(`Could not load registration status: ${error.message || "Please retry."}`, "error");
+      }
+      return false;
+    } finally {
+      updateControls();
+    }
+  }
 
   function renderRegistrationCard(registration) {
     const id = String(registration.id ?? "");
@@ -4328,6 +4387,43 @@ function initializePlayerRegistrationReview() {
     }
   });
 
+  registrationToggle.addEventListener("change", async () => {
+    if (registrationIsOpen === null || registrationSettingsBusy || reviewBusy) {
+      renderRegistrationSettings();
+      return;
+    }
+    const nextState = registrationToggle.checked;
+    if (nextState === registrationIsOpen) return;
+    if (!nextState && !window.confirm("Close player registration? New players will not be able to submit the form.")) {
+      registrationToggle.checked = registrationIsOpen;
+      return;
+    }
+
+    registrationSettingsBusy = true;
+    updateControls();
+    setRegistrationSettingsMessage("Updating registration status…");
+    try {
+      const { data, error } = await sbClient.from("registration_settings")
+        .update({ is_open: nextState, updated_at: new Date().toISOString() })
+        .eq("id", 1)
+        .select("is_open")
+        .maybeSingle();
+      if (error) throw error;
+      if (!data || data.is_open !== nextState) {
+        throw new Error("The registration status was not updated.");
+      }
+      registrationIsOpen = nextState;
+      renderRegistrationSettings();
+      setRegistrationSettingsMessage(`Registration is ${nextState ? "open" : "closed"}.`, "success");
+    } catch (error) {
+      await refreshRegistrationSettings(false);
+      setRegistrationSettingsMessage(`Could not update registration status: ${error.message || "Please retry."}`, "error");
+    } finally {
+      registrationSettingsBusy = false;
+      updateControls();
+    }
+  });
+
   copyButton.addEventListener("click", async () => {
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -4342,6 +4438,7 @@ function initializePlayerRegistrationReview() {
     }
   });
 
+  refreshRegistrationSettings();
   refreshRegistrations();
 }
 

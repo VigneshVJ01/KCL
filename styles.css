@@ -385,13 +385,6 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
   padding: 22px; background: var(--white); border: 1px solid var(--line);
   border-radius: 18px; box-shadow: var(--shadow);
 }
-.public-registration-note {
-  display: grid; gap: 8px; margin: 0; padding: 14px 16px;
-  border-left: 4px solid var(--red); border-radius: 10px; background: #FEF2F2;
-  color: var(--ink); font-size: .88rem;
-}
-.public-registration-note p { margin: 0; }
-.public-registration-note strong { color: var(--red-dark); }
 .public-registration-card form { display: flex; flex-direction: column; gap: 18px; }
 .public-registration-field {
   display: flex; flex-direction: column; gap: 7px;
@@ -426,6 +419,27 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
   border: 2px solid var(--red); border-radius: 14px;
 }
 .public-registration-submit { width: 100%; min-height: 50px; }
+.public-registration-closed, .public-registration-details {
+  margin-top: 16px; padding: 18px; border: 1px solid var(--line);
+  border-left: 4px solid var(--red); border-radius: 16px;
+  background: var(--white); box-shadow: var(--shadow);
+}
+.public-registration-closed { background: #FEF2F2; text-align: center; }
+.public-registration-closed h2, .public-registration-details h2 {
+  margin-bottom: 12px; color: var(--red-dark); font-size: 1.15rem;
+}
+.public-registration-closed p { margin: 0; color: var(--ink); }
+.public-registration-details-list { display: grid; gap: 0; }
+.public-registration-detail-row {
+  display: grid; grid-template-columns: 24px minmax(0, 1fr) auto;
+  align-items: center; gap: 9px; padding: 10px 0;
+  border-bottom: 1px solid var(--line); font-size: .86rem;
+}
+.public-registration-detail-row:first-child { padding-top: 0; }
+.public-registration-detail-row:last-child { padding-bottom: 0; border-bottom: 0; }
+.public-registration-detail-icon { color: var(--red); text-align: center; }
+.public-registration-detail-label { color: var(--muted); font-weight: 600; }
+.public-registration-detail-value { color: var(--ink); font-weight: 700; text-align: right; }
 .public-registration-toast {
   position: fixed; z-index: 100000; left: 50%; bottom: 20px;
   width: min(520px, calc(100vw - 28px)); margin: 0; padding: 13px 16px;
@@ -454,6 +468,40 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
 /* ============ PLAYER REGISTRATION REVIEW ============ */
 .registration-review-head { flex-wrap: wrap; }
 .registration-review-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.registration-settings-control {
+  display: flex; align-items: center; gap: 10px; margin: 4px 0 12px;
+  padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px;
+  background: #FFF7F7;
+}
+.registration-settings-label { color: var(--ink); font-weight: 700; }
+.registration-switch { position: relative; display: inline-flex; width: 46px; height: 26px; flex: 0 0 46px; cursor: pointer; }
+.registration-switch input {
+  position: absolute; width: 1px; height: 1px; opacity: 0;
+}
+.registration-switch-track {
+  width: 100%; height: 100%; border-radius: 999px; background: #94A3B8;
+  transition: background .18s ease;
+}
+.registration-switch-track::before {
+  content: ""; position: absolute; top: 4px; left: 4px; width: 18px; height: 18px;
+  border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.25);
+  transition: transform .18s ease;
+}
+.registration-switch input:checked + .registration-switch-track { background: #16A34A; }
+.registration-switch input:checked + .registration-switch-track::before { transform: translateX(20px); }
+.registration-switch input:focus-visible + .registration-switch-track { outline: 3px solid rgba(176,32,26,.25); outline-offset: 2px; }
+.registration-switch input:disabled + .registration-switch-track { opacity: .55; cursor: not-allowed; }
+.registration-status-badge {
+  display: inline-flex; align-items: center; padding: 4px 10px;
+  border-radius: 999px; font-size: .76rem; font-weight: 800;
+}
+.registration-status-badge.is-open { background: #DCFCE7; color: #166534; }
+.registration-status-badge.is-closed { background: #FEE2E2; color: #991B1B; }
+.registration-status-badge.is-unknown { background: #E2E8F0; color: #475569; }
+.registration-settings-message { margin: -4px 0 12px; font-size: .82rem; font-weight: 600; }
+.registration-settings-message.is-info { color: var(--muted); }
+.registration-settings-message.is-success { color: var(--green); }
+.registration-settings-message.is-error { color: var(--danger); }
 .registration-share { display: flex; flex-direction: column; gap: 6px; margin: 4px 0 12px; }
 .registration-share label { color: var(--muted); font-size: .76rem; font-weight: 700; text-transform: uppercase; }
 .registration-share-row { display: flex; gap: 8px; min-width: 0; }

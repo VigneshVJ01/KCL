@@ -775,7 +775,7 @@ function renderList(key, renderItem, filter) {
 }
 
 /* ---------- Photo helper: resize & compress to JPEG data URL ---------- */
-function fileToDataURL(file, maxSize = 500, quality = 0.8) {
+function fileToDataURL(file, maxSize = 800, quality = 0.8) {
   return new Promise((resolve, reject) => {
     const img = new Image();
     const url = URL.createObjectURL(file);
@@ -799,15 +799,67 @@ function bindListSection(key, fields, renderItem, filter) {
   const listEl = document.getElementById(`${key}-list`);
   if (!addBtn || !form || !listEl) return;
   let editingId = null;
+  const playerPhotoInput = key === "players" ? form.elements.photo : null;
+  const playerPhotoPreview = key === "players" ? form.querySelector("#photo-preview") : null;
+  const playerPhotoPlaceholder = key === "players" ? form.querySelector("#photo-placeholder") : null;
+  const playerPhotoRemove = key === "players" ? form.querySelector("#photo-remove") : null;
+  let photoRemoved = false;
+  let originalPhoto = "";
+  let previewObjectUrl = null;
+
+  function releasePreviewObjectUrl() {
+    if (!previewObjectUrl) return;
+    URL.revokeObjectURL(previewObjectUrl);
+    previewObjectUrl = null;
+  }
+
+  function setPlayerPhotoPreview(source) {
+    if (!playerPhotoPreview || !playerPhotoPlaceholder || !playerPhotoRemove) return;
+    if (source) {
+      playerPhotoPreview.src = source;
+      playerPhotoPreview.classList.remove("hidden");
+      playerPhotoPlaceholder.classList.add("hidden");
+      playerPhotoRemove.classList.remove("hidden");
+    } else {
+      playerPhotoPreview.removeAttribute("src");
+      playerPhotoPreview.classList.add("hidden");
+      playerPhotoPlaceholder.classList.remove("hidden");
+      playerPhotoRemove.classList.add("hidden");
+    }
+  }
 
   addBtn.addEventListener("click", () => {
     editingId = null;
     form.reset();
+    photoRemoved = false;
+    originalPhoto = "";
+    releasePreviewObjectUrl();
+    setPlayerPhotoPreview("");
     form.querySelectorAll("select").forEach(s => s.dispatchEvent(new Event("change")));
     listEl.classList.add("hidden");
     form.classList.remove("hidden");
     if (key === "players") refreshPlayerRoleSelects(null);
   });
+
+  if (playerPhotoInput) {
+    playerPhotoInput.addEventListener("change", () => {
+      releasePreviewObjectUrl();
+      const file = playerPhotoInput.files && playerPhotoInput.files[0];
+      if (!file) {
+        setPlayerPhotoPreview(photoRemoved ? "" : originalPhoto);
+        return;
+      }
+      photoRemoved = false;
+      previewObjectUrl = URL.createObjectURL(file);
+      setPlayerPhotoPreview(previewObjectUrl);
+    });
+    playerPhotoRemove.addEventListener("click", () => {
+      playerPhotoInput.value = "";
+      photoRemoved = true;
+      releasePreviewObjectUrl();
+      setPlayerPhotoPreview("");
+    });
+  }
 
   // Floating action button — mirrors Add (no-op when hidden by permissions)
   const fab = document.createElement("button");
@@ -842,6 +894,13 @@ function bindListSection(key, fields, renderItem, filter) {
     form.classList.add("hidden");
     listEl.classList.remove("hidden");
     editingId = null;
+    if (playerPhotoInput) {
+      playerPhotoInput.value = "";
+      photoRemoved = false;
+      originalPhoto = "";
+      releasePreviewObjectUrl();
+      setPlayerPhotoPreview("");
+    }
   });
 
   form.addEventListener("submit", async e => {
@@ -860,6 +919,8 @@ function bindListSection(key, fields, renderItem, filter) {
       const file = fileInput && fileInput.files && fileInput.files[0];
       if (file) {
         data.photo = await fileToDataURL(file);
+      } else if (photoRemoved) {
+        data.photo = "";
       } else if (editingId) {
         const existing = db.players.find(p => p.id === editingId);
         if (existing && existing.photo) data.photo = existing.photo;
@@ -948,6 +1009,13 @@ function bindListSection(key, fields, renderItem, filter) {
     form.classList.add("hidden");
     listEl.classList.remove("hidden");
     editingId = null;
+    if (playerPhotoInput) {
+      playerPhotoInput.value = "";
+      photoRemoved = false;
+      originalPhoto = "";
+      releasePreviewObjectUrl();
+      setPlayerPhotoPreview("");
+    }
   });
 
   // Edit/delete via event delegation
@@ -989,12 +1057,12 @@ function bindListSection(key, fields, renderItem, filter) {
       form.classList.remove("hidden");
       if (key === "players") refreshPlayerRoleSelects(id);
       // Show existing photo preview when editing a player
-      if (key === "players") {
-        const preview = document.getElementById("photo-preview");
-        if (preview) {
-          if (item.photo) { preview.src = item.photo; preview.classList.remove("hidden"); }
-          else { preview.removeAttribute("src"); preview.classList.add("hidden"); }
-        }
+      if (playerPhotoInput) {
+        playerPhotoInput.value = "";
+        photoRemoved = false;
+        originalPhoto = item.photo || "";
+        releasePreviewObjectUrl();
+        setPlayerPhotoPreview(originalPhoto);
       }
       // Show existing logo/captain previews when editing a team
       if (key === "teams") {
@@ -1048,7 +1116,7 @@ function teamItem(t) {
         <div class="squad-row">
           <span class="squad-number">${index + 1}.</span>
           ${p.photo
-            ? `<img class="player-thumb" src="${p.photo}" alt="${esc(p.name)}" />`
+            ? `<img class="player-thumb" src="${p.photo}" alt="${esc(p.name)}" role="button" tabindex="0" />`
             : `<div class="player-thumb player-thumb-empty">🏏</div>`}
           <span class="squad-name">${esc(p.name)}${tags}</span>
           <span class="badge">${esc(p.role || "Player")}</span>
@@ -1074,7 +1142,7 @@ function playerItem(p) {
   const el = document.createElement("div");
   el.className = "item";
   const thumb = p.photo
-    ? `<img class="player-thumb" src="${p.photo}" alt="${esc(p.name)}" />`
+    ? `<img class="player-thumb" src="${p.photo}" alt="${esc(p.name)}" role="button" tabindex="0" />`
     : `<div class="player-thumb player-thumb-empty">🏏</div>`;
   const subs = [`Base price: ₹${(p.basePrice || 0).toLocaleString("en-IN")}`];
   if (p.soldTo) subs.push(`Team: ${esc(p.soldTo)}`);
@@ -1096,6 +1164,78 @@ function playerItem(p) {
       <button class="btn btn-danger" data-action="delete" data-id="${p.id}">Delete</button>
     </div>`;
   return el;
+}
+
+function initializePlayerPhotoLightbox() {
+  if (document.getElementById("player-photo-lightbox")) return;
+
+  const lightbox = document.createElement("div");
+  lightbox.id = "player-photo-lightbox";
+  lightbox.className = "player-photo-lightbox hidden";
+  lightbox.setAttribute("role", "dialog");
+  lightbox.setAttribute("aria-modal", "true");
+  lightbox.setAttribute("aria-label", "Player photo");
+  lightbox.setAttribute("aria-hidden", "true");
+
+  const image = document.createElement("img");
+  image.className = "player-photo-lightbox-image";
+  image.alt = "Enlarged player photo";
+
+  const closeButton = document.createElement("button");
+  closeButton.type = "button";
+  closeButton.className = "player-photo-lightbox-close";
+  closeButton.setAttribute("aria-label", "Close photo");
+  closeButton.textContent = "×";
+  lightbox.append(image, closeButton);
+  document.body.appendChild(lightbox);
+
+  let previouslyFocused = null;
+  const openPhoto = thumbnail => {
+    const source = thumbnail.currentSrc || thumbnail.getAttribute("src");
+    if (!source) return;
+    previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    image.src = source;
+    image.alt = thumbnail.alt ? `Enlarged photo of ${thumbnail.alt}` : "Enlarged player photo";
+    lightbox.classList.remove("hidden");
+    lightbox.setAttribute("aria-hidden", "false");
+    closeButton.focus();
+  };
+  const closePhoto = () => {
+    if (lightbox.classList.contains("hidden")) return;
+    lightbox.classList.add("hidden");
+    lightbox.setAttribute("aria-hidden", "true");
+    image.removeAttribute("src");
+    if (previouslyFocused && previouslyFocused.isConnected) previouslyFocused.focus();
+  };
+
+  document.addEventListener("click", event => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+    if (!lightbox.classList.contains("hidden") && lightbox.contains(target)) {
+      closePhoto();
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    const thumbnail = target.closest("img.player-thumb");
+    if (thumbnail) {
+      openPhoto(thumbnail);
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }, true);
+
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape") {
+      closePhoto();
+      return;
+    }
+    if ((event.key === "Enter" || event.key === " ") &&
+        event.target instanceof HTMLImageElement && event.target.matches("img.player-thumb")) {
+      event.preventDefault();
+      openPhoto(event.target);
+    }
+  });
 }
 
 function noteItem(n) {
@@ -4261,7 +4401,7 @@ function initializePlayerRegistrationReview() {
     const file = photoInput.files && photoInput.files[0];
     if (file) {
       const compressed = photoInput.dataset.compressedPhoto;
-      update.photo = compressed || await fileToDataURL(file, 500, 0.7);
+      update.photo = compressed || await fileToDataURL(file, 800, 0.8);
       if (!safePhoto(update.photo)) throw new Error("The selected photo could not be processed.");
     }
     const { error } = await sbClient.from("player_registrations").update(update)
@@ -4321,7 +4461,7 @@ function initializePlayerRegistrationReview() {
     const file = input.files && input.files[0];
     if (!file) return;
     try {
-      const photo = await fileToDataURL(file, 500, 0.7);
+      const photo = await fileToDataURL(file, 800, 0.8);
       if (!safePhoto(photo)) throw new Error("The selected photo could not be processed.");
       input.dataset.compressedPhoto = photo;
       preview.src = photo;
@@ -4451,6 +4591,7 @@ const myNotes = n => n.owner === (session.email || session.name);
 function bindStaticUI() {
   initializeCelebrationAudio();
   initializeRequiredRunsTracker();
+  initializePlayerPhotoLightbox();
   // Hide owner-only nav links for non-owners
   document.querySelectorAll('a[href="my-tournament.html"], a[href="my-auction.html"], a[href="my-team.html"], a[href="notes.html"]')
     .forEach(a => { if (session.role !== "owner") a.style.display = "none"; });

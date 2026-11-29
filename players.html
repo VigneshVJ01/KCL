@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://oaznjrsrkrxnsvqdrsxb.supabase.co" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <noscript><link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" /></noscript>
-  <link rel="stylesheet" href="styles.css?v=5" />
+  <link rel="stylesheet" href="styles.css?v=7" />
   <script>try{var __s=JSON.parse(localStorage.getItem("kclwind_session")||"null");if(!__s||__s.role!=="owner")document.documentElement.classList.add("no-owner-links")}catch(e){document.documentElement.classList.add("no-owner-links")}</script>
 </head>
 <body>
@@ -105,7 +105,12 @@
         <label>Player Photo
           <input type="file" name="photo" accept="image/*" />
         </label>
-        <img id="photo-preview" class="photo-preview hidden" alt="Player photo preview" />
+        <div class="player-photo-preview-wrap">
+          <div id="photo-placeholder" class="photo-preview-placeholder" aria-hidden="true">🏏</div>
+          <img id="photo-preview" class="photo-preview hidden" alt="Player photo preview" />
+          <button id="photo-remove" class="photo-remove hidden" type="button"
+            aria-label="Remove player photo">×</button>
+        </div>
         <div class="form-actions">
           <button type="submit" class="btn btn-primary">Save</button>
           <button type="button" class="btn btn-cancel" data-cancel="players">Cancel</button>
@@ -120,6 +125,6 @@
     </div>
   </footer>
 
-  <script src="app.js?v=5"></script>
+  <script src="app.js?v=7"></script>
 </body>
 </html>

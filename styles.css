@@ -584,17 +584,53 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
 
 /* ============ PLAYER PHOTOS ============ */
 .player-thumb {
-  width: 52px; height: 52px; border-radius: 50%; object-fit: cover;
+  width: 64px; height: 64px; border-radius: 50%; object-fit: cover; object-position: center top;
   border: 2.5px solid var(--red); flex-shrink: 0;
-  box-shadow: 0 2px 8px rgba(176,32,26,.2);
+  box-shadow: 0 2px 8px rgba(176,32,26,.2); cursor: zoom-in;
 }
+.player-thumb:focus-visible { outline: 3px solid var(--gold); outline-offset: 3px; }
 .player-thumb-empty {
   display: flex; align-items: center; justify-content: center;
   background: linear-gradient(135deg, #FEF2F2, #FEE2E2); font-size: 1.3rem;
+  cursor: default;
 }
+.player-photo-lightbox {
+  position: fixed; inset: 0; z-index: 9000; display: flex;
+  align-items: center; justify-content: center; padding: 24px;
+  background: rgba(8,12,24,.92); cursor: zoom-out;
+}
+.player-photo-lightbox-image {
+  display: block; max-width: 90vw; max-height: 90vh;
+  border-radius: 14px; object-fit: contain; box-shadow: 0 16px 48px rgba(0,0,0,.5);
+}
+.player-photo-lightbox-close {
+  position: absolute; top: 14px; right: 16px; width: 44px; height: 44px;
+  border: 1px solid rgba(255,255,255,.55); border-radius: 50%;
+  background: rgba(255,255,255,.14); color: #fff; font-size: 1.8rem;
+  line-height: 1; cursor: pointer;
+}
+.player-photo-lightbox-close:hover { background: rgba(255,255,255,.28); }
 .photo-preview {
-  width: 90px; height: 90px; border-radius: 14px; object-fit: cover;
-  border: 2px solid var(--red); align-self: flex-start;
+  display: block; width: 90px; height: 90px; border-radius: 14px;
+  object-fit: cover; border: 2px solid var(--red);
+}
+.player-photo-preview-wrap {
+  position: relative; width: 90px; height: 90px; align-self: flex-start;
+}
+.photo-preview-placeholder {
+  display: flex; width: 90px; height: 90px; align-items: center;
+  justify-content: center; border: 2px solid var(--line); border-radius: 14px;
+  background: #F3F4F6; color: var(--muted); font-size: 2rem;
+}
+.photo-remove {
+  position: absolute; top: -8px; right: -8px; z-index: 1;
+  display: flex; width: 24px; height: 24px; align-items: center; justify-content: center;
+  border: 0; border-radius: 50%; background: var(--danger); color: #fff;
+  font: 700 16px/1 var(--font); cursor: pointer;
+  box-shadow: 0 2px 6px rgba(0,0,0,.25);
+}
+.photo-remove:hover { background: #B91C1C; }
+.photo-remove:focus-visible { outline: 3px solid var(--gold); outline-offset: 2px; }
 }
 
 /* ============ AUCTION STAGE (LIVE) ============ */
@@ -612,7 +648,7 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
   border: 1px solid rgba(255,255,255,.14);
   backdrop-filter: blur(10px);
   border-radius: 24px;
-  width: 100%; max-width: 1080px; padding: 26px 24px;
+  width: 100%; max-width: 1080px; padding: 18px 20px;
   text-align: center; color: #fff;
   box-shadow: 0 30px 70px rgba(0,0,0,.5);
   max-height: 94vh; overflow-y: auto;
@@ -626,7 +662,7 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
 .stage-main .stage-details { align-items: center; }
 .stage-top {
   display: flex; align-items: center; justify-content: space-between;
-  margin-bottom: 16px; gap: 8px; flex-wrap: wrap;
+  margin-bottom: 12px; gap: 8px; flex-wrap: wrap;
 }
 .stage-counter { font-size: .82rem; font-weight: 700; color: rgba(255,255,255,.7); }
 .ao-myteam {
@@ -635,26 +671,28 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
   padding: 6px 14px; border-radius: 999px; white-space: nowrap;
   box-shadow: 0 4px 12px rgba(176,32,26,.5);
 }
-.player-photo-wrap { display: flex; justify-content: center; margin-bottom: 14px; }
+.player-photo-wrap { display: flex; justify-content: center; margin-bottom: 10px; }
 .player-photo {
-  width: min(220px, 55vw); height: min(220px, 55vw); border-radius: 50%;
-  object-fit: cover;
-  border: 5px solid var(--gold);
-  box-shadow: 0 0 0 8px rgba(245,197,66,.25), 0 0 40px rgba(245,197,66,.35),
+  width: auto; height: clamp(320px, 52vh, 620px); max-width: 100%;
+  aspect-ratio: 3 / 4; border-radius: 24px;
+  object-fit: contain; object-position: center; background: rgba(0,0,0,.35);
+  border: 8px solid var(--gold);
+  box-shadow: 0 0 0 12px rgba(245,197,66,.25), 0 0 52px rgba(245,197,66,.38),
     0 12px 30px rgba(0,0,0,.4);
 }
 .stage-name {
-  font-size: clamp(1.8rem, 6vw, 2.4rem); color: #fff; margin-bottom: 10px;
-  text-transform: uppercase;
+  font-size: clamp(1.7rem, 5vw, 2.4rem); color: #fff; margin-bottom: 8px;
+  font-family: var(--font); font-weight: 700; letter-spacing: .04em; line-height: 1.2;
+  text-transform: none;
 }
 .stage-details {
-  margin-bottom: 22px; display: flex; flex-direction: column;
-  align-items: center; gap: 8px;
+  margin-bottom: 14px; display: flex; flex-direction: column;
+  align-items: center; gap: 7px;
 }
 .stage-price {
-  display: inline-block; font-size: 1.05rem; font-weight: 800; color: #1F2937;
+  display: inline-block; font-size: 1rem; font-weight: 800; color: #1F2937;
   background: linear-gradient(135deg, var(--gold), #E8A90C);
-  padding: 7px 20px; border-radius: 999px;
+  padding: 6px 16px; border-radius: 999px;
   box-shadow: 0 4px 14px rgba(245,197,66,.4);
 }
 .stage-team { font-size: .9rem; color: rgba(255,255,255,.75); font-weight: 600; }
@@ -686,6 +724,32 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
 .price-error {
   width: 100%; color: #FCA5A5; font-size: .8rem; font-weight: 700;
   text-align: center; margin-top: 4px;
+}
+@media (max-width: 699.98px) {
+  .auction-overlay { padding: 12px; }
+  .auction-stage { padding: 14px 12px; }
+  .player-photo {
+    width: min(70vw, 300px); height: auto; aspect-ratio: 3 / 4;
+    border-width: 5px;
+  }
+  .stage-name { font-size: clamp(1.45rem, 7vw, 2rem); }
+  .stage-price { font-size: .95rem; padding: 6px 14px; }
+}
+@media (max-height: 800px) and (min-width: 700px) {
+  .auction-stage { padding: 14px 18px; }
+  .stage-top { margin-bottom: 8px; }
+  .player-photo-wrap { margin-bottom: 8px; }
+  .stage-name { font-size: clamp(1.5rem, 4vw, 2.1rem); margin-bottom: 5px; }
+  .stage-details { margin-bottom: 10px; gap: 6px; }
+  .stage-price { font-size: .9rem; padding: 5px 14px; }
+}
+@media (max-width: 699.98px) {
+  .player-thumb { width: 56px; height: 56px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .player-photo-lightbox, .player-photo-lightbox-image, .player-photo-lightbox-close {
+    transition: none;
+  }
 }
 
 /* ============ TEAM SQUAD PANEL ============ */
@@ -1268,8 +1332,10 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
 @media (min-width: 900px) {
   .page-grid { grid-template-columns: repeat(4, 1fr); }
 }
-@media (max-width: 900px) {
+@media (max-width: 699.98px) {
   .stage-layout { grid-template-columns: 1fr; }
+}
+@media (max-width: 900px) {
   .squad-panel { min-height: 0; }
   .squad-table-wrap { max-height: 40vh; }
 }

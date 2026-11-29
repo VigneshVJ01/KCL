@@ -853,7 +853,7 @@ function bindListSection(key, fields, renderItem, filter) {
       previewObjectUrl = URL.createObjectURL(file);
       setPlayerPhotoPreview(previewObjectUrl);
     });
-    playerPhotoRemove.addEventListener("click", () => {
+    playerPhotoRemove?.addEventListener("click", () => {
       playerPhotoInput.value = "";
       photoRemoved = true;
       releasePreviewObjectUrl();

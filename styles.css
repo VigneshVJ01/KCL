@@ -631,38 +631,39 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
 }
 .photo-remove:hover { background: #B91C1C; }
 .photo-remove:focus-visible { outline: 3px solid var(--gold); outline-offset: 2px; }
-}
 
 /* ============ AUCTION STAGE (LIVE) ============ */
-.auction-overlay {
-  position: fixed; inset: 0; z-index: 100;
-  background:
-    radial-gradient(ellipse at 50% -10%, rgba(245,197,66,.18), transparent 55%),
-    linear-gradient(160deg, var(--navy) 0%, #241019 55%, var(--maroon) 100%);
+#auction-overlay.auction-overlay {
+  position: fixed; inset: 0; z-index: 200; overflow: hidden;
   display: flex; align-items: center; justify-content: center;
-  padding: 20px;
+  padding: 16px;
+  background: linear-gradient(135deg, #1E2A44, #7A0F0F);
 }
 .auction-stage {
   position: relative;
-  background: rgba(255,255,255,.06);
+  display: flex; flex-direction: column; min-height: 0;
+  width: 100%; height: 100%; max-width: 1600px; max-height: 100vh;
+  padding: 16px; overflow: hidden;
+  background: rgba(12,20,38,.58);
   border: 1px solid rgba(255,255,255,.14);
   backdrop-filter: blur(10px);
   border-radius: 24px;
-  width: 100%; max-width: 1080px; padding: 18px 20px;
   text-align: center; color: #fff;
   box-shadow: 0 30px 70px rgba(0,0,0,.5);
-  max-height: 94vh; overflow-y: auto;
 }
 .stage-layout {
-  display: grid; grid-template-columns: 1fr 36%; gap: 20px;
-  align-items: start; text-align: left;
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 38%);
+  gap: 16px; align-items: stretch; min-height: 0; height: 100%;
+  flex: 1; text-align: left;
 }
-.stage-main { text-align: center; min-width: 0; }
-.stage-main .stage-top { justify-content: center; }
-.stage-main .stage-details { align-items: center; }
+.stage-main {
+  display: flex; flex-direction: column; align-items: center;
+  min-width: 0; min-height: 0; overflow: hidden; text-align: center;
+}
+.stage-main .stage-top { justify-content: center; width: 100%; }
 .stage-top {
   display: flex; align-items: center; justify-content: space-between;
-  margin-bottom: 12px; gap: 8px; flex-wrap: wrap;
+  flex: none; margin-bottom: 6px; gap: 8px; flex-wrap: wrap;
 }
 .stage-counter { font-size: .82rem; font-weight: 700; color: rgba(255,255,255,.7); }
 .ao-myteam {
@@ -671,9 +672,12 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
   padding: 6px 14px; border-radius: 999px; white-space: nowrap;
   box-shadow: 0 4px 12px rgba(176,32,26,.5);
 }
-.player-photo-wrap { display: flex; justify-content: center; margin-bottom: 10px; }
-.player-photo {
-  width: auto; height: clamp(320px, 52vh, 620px); max-width: 100%;
+.player-photo-wrap {
+  display: flex; justify-content: center; align-items: center;
+  flex: 0 1 auto; min-height: 0; max-width: 100%; margin: 0 auto 4px;
+}
+.auction-stage .player-photo {
+  width: auto; height: min(42vh, 460px); max-width: 100%;
   aspect-ratio: 3 / 4; border-radius: 24px;
   object-fit: contain; object-position: center; background: rgba(0,0,0,.35);
   border: 8px solid var(--gold);
@@ -681,67 +685,86 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
     0 12px 30px rgba(0,0,0,.4);
 }
 .stage-name {
-  font-size: clamp(1.7rem, 5vw, 2.4rem); color: #fff; margin-bottom: 8px;
-  font-family: var(--font); font-weight: 700; letter-spacing: .04em; line-height: 1.2;
-  text-transform: none;
+  flex: none; font-size: clamp(28px, 3vw, 44px); color: #fff;
+  margin: 4px 0 6px; font-family: var(--font); font-weight: 700;
+  letter-spacing: .04em; line-height: 1.1; text-transform: none;
 }
 .stage-details {
-  margin-bottom: 14px; display: flex; flex-direction: column;
-  align-items: center; gap: 7px;
+  display: flex; flex: none; flex-direction: row; align-items: center;
+  justify-content: center; flex-wrap: wrap; gap: 8px;
+  margin: 0 0 6px; color: #fff;
 }
 .stage-price {
-  display: inline-block; font-size: 1rem; font-weight: 800; color: #1F2937;
+  display: inline-block; font-size: .95rem; font-weight: 800; color: #1F2937;
   background: linear-gradient(135deg, var(--gold), #E8A90C);
-  padding: 6px 16px; border-radius: 999px;
+  padding: 5px 14px; border-radius: 999px;
   box-shadow: 0 4px 14px rgba(245,197,66,.4);
 }
 .stage-team { font-size: .9rem; color: rgba(255,255,255,.75); font-weight: 600; }
-.stage-actions { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+.stage-actions {
+  display: flex; flex: none; width: 100%; gap: 10px; justify-content: center;
+  flex-wrap: wrap; margin-top: auto;
+}
 .btn-sold {
-  background: var(--green); color: #fff; font-size: 1.05rem;
-  padding: 14px 36px; border-radius: 14px;
+  background: var(--green); color: #fff; font-size: .98rem;
+  padding: 10px 22px; border-radius: 12px;
   box-shadow: 0 6px 18px rgba(22,163,74,.45);
 }
 .btn-sold:hover { background: #15803D; }
 .btn-unsold {
-  background: rgba(255,255,255,.12); color: #fff; font-size: 1rem;
-  padding: 13px 28px; border-radius: 14px;
+  background: rgba(255,255,255,.12); color: #fff; font-size: .95rem;
+  padding: 10px 20px; border-radius: 12px;
   border: 1.5px solid rgba(255,255,255,.4);
 }
 .btn-unsold:hover { background: rgba(255,255,255,.2); }
 .team-picker {
   display: flex; align-items: center; gap: 10px; justify-content: center;
-  margin-top: 16px; flex-wrap: wrap;
+  flex: none; width: 100%; margin-top: 8px; flex-wrap: wrap;
 }
-.team-picker label { font-weight: 700; color: #fff; font-size: .9rem; }
+.team-picker label { font-weight: 700; color: #fff; font-size: .84rem; }
 .team-picker select, .ao-price-input {
-  padding: 11px 12px; border: 1.5px solid rgba(255,255,255,.3);
-  border-radius: 10px; font-size: .95rem; font-family: var(--font);
-  background: rgba(255,255,255,.1); color: #fff; min-width: 170px;
+  padding: 8px 10px; border: 1.5px solid rgba(255,255,255,.4);
+  border-radius: 9px; font-size: .88rem; font-family: var(--font);
+  background: #fff; color: var(--ink); min-width: 130px;
 }
-.team-picker select option { color: var(--ink); }
-.ao-price-input { width: 110px; }
+.team-picker select option { color: var(--ink); background: #fff; }
+.ao-price-input { width: 90px; min-width: 90px; }
 .price-error {
-  width: 100%; color: #FCA5A5; font-size: .8rem; font-weight: 700;
-  text-align: center; margin-top: 4px;
+  flex: 1 0 100%; width: 100%; color: #FCA5A5; font-size: .8rem;
+  font-weight: 700; text-align: center; margin-top: 0;
 }
 @media (max-width: 699.98px) {
-  .auction-overlay { padding: 12px; }
-  .auction-stage { padding: 14px 12px; }
-  .player-photo {
-    width: min(70vw, 300px); height: auto; aspect-ratio: 3 / 4;
+  #auction-overlay.auction-overlay {
+    align-items: flex-start; overflow-x: hidden; overflow-y: auto; padding: 8px;
+  }
+  .auction-stage {
+    height: auto; max-height: none; min-height: 100%; overflow: visible;
+    padding: 12px; border-radius: 18px;
+  }
+  .stage-layout {
+    grid-template-columns: minmax(0, 1fr); flex: none; height: auto; gap: 14px;
+  }
+  .stage-main { overflow: visible; }
+  .auction-stage .player-photo {
+    width: auto; height: min(34vh, 300px); max-height: 34vh; aspect-ratio: 3 / 4;
     border-width: 5px;
   }
-  .stage-name { font-size: clamp(1.45rem, 7vw, 2rem); }
-  .stage-price { font-size: .95rem; padding: 6px 14px; }
+  .stage-name { font-size: clamp(28px, 7vw, 36px); }
+  .stage-actions { margin-top: 8px; }
+  .squad-panel { height: auto; min-height: 280px; max-height: 52vh; }
+  .squad-table-wrap { max-height: 38vh; }
 }
 @media (max-height: 800px) and (min-width: 700px) {
-  .auction-stage { padding: 14px 18px; }
-  .stage-top { margin-bottom: 8px; }
-  .player-photo-wrap { margin-bottom: 8px; }
-  .stage-name { font-size: clamp(1.5rem, 4vw, 2.1rem); margin-bottom: 5px; }
-  .stage-details { margin-bottom: 10px; gap: 6px; }
-  .stage-price { font-size: .9rem; padding: 5px 14px; }
+  .auction-stage .player-photo { height: min(36vh, 380px); }
+  .stage-top { margin-bottom: 4px; }
+  .player-photo-wrap { margin-bottom: 2px; }
+  .stage-name { font-size: clamp(28px, 3vw, 38px); margin: 2px 0 4px; }
+  .stage-details { margin-bottom: 4px; gap: 6px; }
+  .stage-actions { gap: 8px; }
+  .team-picker { gap: 6px; margin-top: 6px; }
+  .team-picker select, .ao-price-input { padding: 6px 8px; font-size: .82rem; }
+  .squad-head { margin-bottom: 6px; }
+  .squad-table thead th, .squad-table td { padding: 6px 8px; }
 }
 @media (max-width: 699.98px) {
   .player-thumb { width: 56px; height: 56px; }
@@ -756,12 +779,13 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
 .squad-panel {
   background: rgba(255,255,255,.07);
   border: 1px solid rgba(255,255,255,.14);
-  border-radius: 18px; padding: 14px;
-  display: flex; flex-direction: column; min-height: 320px;
+  border-radius: 18px; padding: 12px;
+  display: flex; flex-direction: column; min-width: 0; min-height: 0;
+  height: 100%; overflow: hidden;
 }
 .squad-head {
   display: flex; align-items: center; justify-content: space-between;
-  gap: 10px; margin-bottom: 10px;
+  flex: none; min-width: 0; gap: 10px; margin-bottom: 8px;
 }
 .squad-title {
   font-family: var(--font-display); font-size: 1.15rem;
@@ -770,29 +794,33 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
 .squad-team-select {
   padding: 8px 10px; border-radius: 10px; font-size: .85rem;
   font-family: var(--font); font-weight: 700; color: var(--ink);
-  background: rgba(255,255,255,.95); border: none; max-width: 160px;
+  background: #fff; border: none; max-width: 45%; min-width: 0;
 }
 .squad-table-wrap {
-  flex: 1; overflow-y: auto; max-height: 46vh;
+  flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto;
   border: 1px solid rgba(255,255,255,.12); border-radius: 12px;
 }
-.squad-table { width: 100%; border-collapse: collapse; font-size: 1rem; }
+.squad-table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: .92rem; }
+.squad-table th:nth-child(1), .squad-table td:nth-child(1) { width: 8%; }
+.squad-table th:nth-child(2), .squad-table td:nth-child(2) { width: 42%; }
+.squad-table th:nth-child(3), .squad-table td:nth-child(3) { width: 25%; }
+.squad-table th:nth-child(4), .squad-table td:nth-child(4) { width: 25%; }
 .squad-table thead th {
   position: sticky; top: 0; z-index: 2;
   background: rgba(30,42,68,.95); color: var(--gold);
   font-size: .72rem; text-transform: uppercase; letter-spacing: .6px;
-  padding: 10px 12px; text-align: left;
+  padding: 8px 8px; text-align: left;
 }
 .squad-table td {
-  padding: 9px 12px; color: #fff; border-top: 1px solid rgba(255,255,255,.1);
-  font-weight: 600;
+  padding: 8px 8px; color: #fff; border-top: 1px solid rgba(255,255,255,.1);
+  font-weight: 600; overflow-wrap: anywhere;
 }
-.squad-table td:first-child { color: rgba(255,255,255,.55); width: 34px; text-align: center; }
+.squad-table td:first-child { color: #fff; text-align: center; }
 .squad-table td.squad-type {
-  color: var(--gold); font-size: .78rem; font-weight: 800;
-  text-transform: uppercase; letter-spacing: .5px; white-space: nowrap;
+  color: #fff; font-size: .78rem; font-weight: 800;
+  text-transform: uppercase; letter-spacing: .35px; white-space: normal;
 }
-.squad-table td:last-child { text-align: right; color: var(--gold); white-space: nowrap; }
+.squad-table td:last-child { text-align: right; color: #fff; white-space: nowrap; }
 .squad-table tbody tr.row-new { animation: row-flash 1.6s ease; }
 @keyframes row-flash {
   0% { background: rgba(22,163,74,.55); }
@@ -801,10 +829,11 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
 .squad-empty { text-align: center !important; color: rgba(255,255,255,.5) !important; }
 .squad-foot {
   display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-  margin-top: 10px; padding-top: 10px;
+  flex: none; margin-top: 8px; padding-top: 8px;
   border-top: 1px solid rgba(255,255,255,.15);
   font-size: .85rem; font-weight: 800; color: #fff;
 }
+.squad-foot span:first-child { color: #fff; }
 .squad-foot span:last-child { color: var(--gold); }
 .unsold-row {
   display: flex; align-items: center; justify-content: space-between;
@@ -1337,7 +1366,6 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
 }
 @media (max-width: 900px) {
   .squad-panel { min-height: 0; }
-  .squad-table-wrap { max-height: 40vh; }
 }
 @media (min-width: 1200px) {
   .squad-table { font-size: 1.15rem; }

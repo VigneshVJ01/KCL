@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://oaznjrsrkrxnsvqdrsxb.supabase.co" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <noscript><link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" /></noscript>
-  <link rel="stylesheet" href="styles.css?v=3" />
+  <link rel="stylesheet" href="styles.css?v=12" />
   <script>try{var __s=JSON.parse(localStorage.getItem("kclwind_session")||"null");if(!__s||__s.role!=="owner")document.documentElement.classList.add("no-owner-links")}catch(e){document.documentElement.classList.add("no-owner-links")}</script>
 </head>
 <body>
@@ -44,25 +44,26 @@
   </header>
 
   <main class="container">
-    <section id="tournament" class="card">
+    <section id="tournaments-section" class="card">
       <div class="section-head">
         <h2>Tournament Details</h2>
-        <button class="btn btn-edit" data-edit="tournament">Edit</button>
+        <button id="add-tournament" type="button" class="btn btn-primary">+ Add Tournament</button>
       </div>
-      <div id="tournament-view" class="detail-grid">
-        <div class="detail"><span class="label">Tournament Name</span><span class="value" data-field="name">—</span></div>
-        <div class="detail"><span class="label">Ground</span><span class="value" data-field="ground">—</span></div>
-        <div class="detail"><span class="label">Date &amp; Time</span><span class="value" data-field="datetime">—</span></div>
-      </div>
+      <p id="tournament-message" class="tournament-message" role="status" aria-live="polite"></p>
       <form id="tournament-form" class="edit-form hidden">
-        <label>Tournament Name<input type="text" name="name" required /></label>
-        <label>Ground<input type="text" name="ground" required /></label>
+        <label>Tournament Name<input type="text" name="name" maxlength="100" required /></label>
+        <label>Registration Link Name<input type="text" name="slug" maxlength="100" pattern="[a-z0-9]+(-[a-z0-9]+)*" required /><span id="tournament-slug-error" class="tournament-slug-error" aria-live="polite"></span></label>
+        <label>Ground<input type="text" name="ground" maxlength="150" required /></label>
         <label>Date &amp; Time<input type="datetime-local" name="datetime" required /></label>
+        <label>Registration Fees<input type="text" name="registrationFees" maxlength="100" /></label>
+        <label>Auction Date<input type="datetime-local" name="auctionDate" /></label>
+        <label class="tournament-note-field">Additional Note<textarea name="note" rows="3" maxlength="1000"></textarea></label>
         <div class="form-actions">
-          <button type="submit" class="btn btn-primary">Save</button>
-          <button type="button" class="btn btn-cancel" data-cancel="tournament">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Tournament</button>
+          <button id="cancel-tournament" type="button" class="btn btn-cancel">Cancel</button>
         </div>
       </form>
+      <div id="tournaments-list" class="tournaments-list"></div>
     </section>
 
     <section id="my-tournament" class="card owner-only-section">
@@ -95,6 +96,6 @@
     </div>
   </footer>
 
-  <script src="app.js?v=3"></script>
+  <script src="app.js?v=12"></script>
 </body>
 </html>

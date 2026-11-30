@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://oaznjrsrkrxnsvqdrsxb.supabase.co" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <noscript><link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" /></noscript>
-  <link rel="stylesheet" href="styles.css?v=7" />
+  <link rel="stylesheet" href="styles.css?v=12" />
   <script>try{var __s=JSON.parse(localStorage.getItem("kclwind_session")||"null");if(!__s||__s.role!=="owner")document.documentElement.classList.add("no-owner-links")}catch(e){document.documentElement.classList.add("no-owner-links")}</script>
 </head>
 <body>
@@ -50,25 +50,52 @@
         <div class="registration-review-actions">
           <button type="button" class="btn btn-primary" id="approve-all-registrations">Approve all</button>
           <button type="button" class="btn btn-edit" id="refresh-registrations">Refresh</button>
+          <button type="button" class="btn btn-edit" id="recover-approved-players">Recover approved players</button>
         </div>
       </div>
-      <div class="registration-settings-control">
-        <span class="registration-settings-label">Registration:</span>
-        <label class="registration-switch">
-          <input id="registration-open-toggle" type="checkbox" role="switch" aria-label="Toggle public player registration" disabled />
-          <span class="registration-switch-track" aria-hidden="true"></span>
-        </label>
-        <span id="registration-status-badge" class="registration-status-badge is-unknown">Loading…</span>
-      </div>
-      <p id="registration-settings-message" class="registration-settings-message hidden" aria-live="polite"></p>
-      <div class="registration-share">
-        <label for="registration-share-link">Registration link</label>
-        <div class="registration-share-row">
-          <input id="registration-share-link" type="url" readonly />
-          <button type="button" class="btn btn-edit" id="copy-registration-link">Copy</button>
+      <div class="registration-management-row">
+        <div class="registration-share">
+          <label for="registration-share-link">Registration link</label>
+          <div class="registration-share-row">
+            <input id="registration-share-link" type="url" readonly />
+            <button type="button" class="btn btn-edit" id="copy-registration-link">Copy</button>
+          </div>
+        </div>
+        <div class="registration-toggle-panel">
+          <div class="registration-toggle-heading">
+            <span class="registration-toggle-label">Registration:</span>
+            <label class="registration-switch">
+              <input id="registration-open-toggle" type="checkbox" role="switch" aria-label="Open or close player registration" />
+              <span class="registration-switch-track" aria-hidden="true"></span>
+            </label>
+            <span id="registration-status-badge" class="registration-state-badge is-closed">Closed</span>
+            <label id="registration-tournament-picker" class="registration-tournament-picker" for="registration-tournament-select">
+              <span>Tournament</span>
+              <select id="registration-tournament-select" class="registration-tournament-select" aria-label="Choose a tournament to open or close registration"></select>
+            </label>
+          </div>
+          <p id="registration-open-for" class="registration-open-for hidden"></p>
+          <p id="registration-no-tournaments" class="registration-no-tournaments hidden">
+            Add a tournament first: <a href="tournament.html">Tournament page</a>
+          </p>
+          <p id="registration-toggle-message" class="registration-toggle-message" role="status" aria-live="polite"></p>
         </div>
       </div>
       <p id="registration-message" class="registration-message" aria-live="polite"></p>
+      <div id="approved-player-recovery-results" class="approved-player-recovery-results hidden" aria-live="polite">
+        <p>Restored players:</p>
+        <ul id="approved-player-recovery-names"></ul>
+        <p id="approved-player-recovery-warning" class="approved-player-recovery-warning hidden"></p>
+      </div>
+      <div id="registrations-loading-skeleton" class="registrations-loading-skeleton" aria-hidden="true">
+        <div class="registration-skeleton-card"><span></span><i></i><i></i></div>
+        <div class="registration-skeleton-card"><span></span><i></i><i></i></div>
+        <div class="registration-skeleton-card"><span></span><i></i><i></i></div>
+      </div>
+      <div id="registrations-load-error" class="registrations-load-error hidden" role="alert">
+        <span>Could not load registrations.</span>
+        <button type="button" class="btn btn-edit" id="retry-registrations">Retry</button>
+      </div>
       <div id="registrations-list" class="item-list"></div>
     </section>
 
@@ -125,6 +152,6 @@
     </div>
   </footer>
 
-  <script src="app.js?v=7"></script>
+  <script src="app.js?v=12"></script>
 </body>
 </html>

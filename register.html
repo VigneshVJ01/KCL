@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=7" />
+  <link rel="stylesheet" href="styles.css?v=11" />
 </head>
 <body class="public-registration-body">
   <main class="public-registration-page">
@@ -50,9 +50,19 @@
       <section id="registration-closed" class="public-registration-closed hidden" aria-labelledby="registration-closed-title">
         <h2 id="registration-closed-title">Registration is closed</h2>
         <p>Thank you for your interest.</p>
+        <p id="registration-closed-tournament" class="public-registration-closed-tournament hidden"></p>
       </section>
-      <section class="public-registration-details" aria-labelledby="tournament-details-title">
-        <h2 id="tournament-details-title">Tournament Details</h2>
+      <section id="registration-tournament-choices" class="public-registration-details public-registration-choices hidden" aria-labelledby="registration-tournament-choices-title">
+        <p class="public-registration-details-eyebrow">Registration open</p>
+        <h2 id="registration-tournament-choices-title">Choose a tournament</h2>
+        <div id="registration-tournament-choice-list" class="public-registration-choice-list"></div>
+      </section>
+      <section id="registration-invalid-link" class="public-registration-closed public-registration-invalid hidden" aria-live="polite">
+        <h2>This registration link is not valid.</h2>
+      </section>
+      <section id="registration-tournament-details" class="public-registration-details hidden" aria-labelledby="tournament-details-title">
+        <p class="public-registration-details-eyebrow">Tournament Details</p>
+        <h2 id="tournament-details-title">Tournament</h2>
         <div id="tournament-details-list" class="public-registration-details-list"></div>
       </section>
       <p id="registration-message" class="public-registration-toast hidden" role="status" aria-live="polite"></p>
@@ -62,13 +72,6 @@
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script>
     (() => {
-      const TOURNAMENT_DETAILS = [
-        { icon: "📅", label: "Match Date :-", value: "27th Dec 2027" },
-        { icon: "📍", label: "Venue :-", value: "K.I.A.D.B Ground" },
-        { icon: "🕗", label: "Time :-", value: "8 AM" },
-        { icon: "₹", label: "Registration fees for this Tournament :-", value: "300 rs" },
-        { icon: "🔨", label: "Auction Date :-", value: "13th Dec 2027" }
-      ];
       const SUPABASE_CONFIG = {
         url: "https://oaznjrsrkrxnsvqdrsxb.supabase.co",
         anonKey: "sb_publishable_tjNBTZUXSrpIvF1ZA2jYCw_z-Jm7nk7"
@@ -82,6 +85,8 @@
       const message = document.getElementById("registration-message");
       const registrationFormCard = document.getElementById("registration-form-card");
       const registrationClosedCard = document.getElementById("registration-closed");
+      const tournamentDetailsCard = document.getElementById("registration-tournament-details");
+      const tournamentDetailsTitle = document.getElementById("tournament-details-title");
       const tournamentDetailsList = document.getElementById("tournament-details-list");
       const honeypot = form.elements.website;
       let selectedRole = "";
@@ -89,6 +94,15 @@
       let photoProcessing = false;
       let saveFailed = false;
       let toastTimeout = 0;
+      let activeTournamentId = null;
+      let selectedTournament = null;
+      const registrationParams = new URLSearchParams(window.location.search);
+      const hasTournamentSlug = registrationParams.has("t");
+      const requestedTournamentSlug = String(registrationParams.get("t") || "").trim();
+      const registrationClosedTournament = document.getElementById("registration-closed-tournament");
+      const tournamentChoicesCard = document.getElementById("registration-tournament-choices");
+      const tournamentChoiceList = document.getElementById("registration-tournament-choice-list");
+      const invalidLinkCard = document.getElementById("registration-invalid-link");
 
       function showMessage(text, kind) {
         clearTimeout(toastTimeout);
@@ -107,8 +121,44 @@
         }, 4500);
       }
 
-      function renderTournamentDetails() {
-        TOURNAMENT_DETAILS.forEach(detail => {
+      function ordinalDay(day) {
+        const remainder = day % 100;
+        const suffix = remainder >= 11 && remainder <= 13 ? "th"
+          : day % 10 === 1 ? "st" : day % 10 === 2 ? "nd" : day % 10 === 3 ? "rd" : "th";
+        return `${day}${suffix}`;
+      }
+
+      function formatTournamentDate(value, includeTime) {
+        const raw = String(value == null ? "" : value).trim();
+        if (!raw) return "";
+        const dateOnly = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+        const date = dateOnly
+          ? new Date(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3]))
+          : new Date(raw);
+        if (Number.isNaN(date.getTime())) return raw;
+        const formatted = `${ordinalDay(date.getDate())} ${date.toLocaleString("en-US", { month: "short" })} ${date.getFullYear()}`;
+        if (!includeTime) return formatted;
+        return `${formatted}, ${date.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}`;
+      }
+
+      function formatRegistrationFees(value) {
+        const fees = String(value == null ? "" : value).trim();
+        return /^\d+(?:\.\d+)?$/.test(fees) ? `₹${fees}` : fees;
+      }
+
+      function renderTournamentDetails(tournament) {
+        tournamentDetailsList.replaceChildren();
+        const name = String(tournament.name || "").trim();
+        tournamentDetailsTitle.textContent = name || "Tournament Details";
+        const details = [
+          { icon: "📅", label: "Tournament Date and Time :-", value: formatTournamentDate(tournament.match_datetime, true) },
+          { icon: "📍", label: "Venue :-", value: String(tournament.ground || "").trim() },
+          { icon: "₹", label: "Registration Fees :-", value: formatRegistrationFees(tournament.registration_fees) },
+          { icon: "🔨", label: "Auction Date :-", value: formatTournamentDate(tournament.auction_date, false) },
+          { icon: "📝", label: "Note :-", value: String(tournament.note || "").trim() }
+        ];
+        details.forEach(detail => {
+          if (!detail.value) return;
           const row = document.createElement("div");
           row.className = "public-registration-detail-row";
           const icon = document.createElement("span");
@@ -124,13 +174,74 @@
           row.append(icon, label, value);
           tournamentDetailsList.appendChild(row);
         });
+        tournamentDetailsCard.classList.remove("hidden");
       }
 
-      function setRegistrationClosed(isClosed) {
-        registrationFormCard.classList.toggle("hidden", isClosed);
-        registrationClosedCard.classList.toggle("hidden", !isClosed);
-        if (isClosed) showMessage("", "");
+      function setSelectedTournament(tournament) {
+        selectedTournament = tournament || null;
+        activeTournamentId = tournament && tournament.id != null ? tournament.id : null;
       }
+
+      function showRegistrationForm(tournament) {
+        setSelectedTournament(tournament);
+        tournamentChoicesCard.classList.add("hidden");
+        invalidLinkCard.classList.add("hidden");
+        registrationClosedCard.classList.add("hidden");
+        registrationClosedTournament.textContent = "";
+        registrationClosedTournament.classList.add("hidden");
+        registrationFormCard.classList.remove("hidden");
+        renderTournamentDetails(tournament);
+        showMessage("", "");
+      }
+
+      function showRegistrationClosed(tournament = null) {
+        setSelectedTournament(tournament);
+        registrationFormCard.classList.add("hidden");
+        tournamentChoicesCard.classList.add("hidden");
+        invalidLinkCard.classList.add("hidden");
+        tournamentDetailsCard.classList.add("hidden");
+        registrationClosedCard.classList.remove("hidden");
+        const name = String(tournament && tournament.name || "").trim();
+        registrationClosedTournament.textContent = name ? `Tournament: ${name}` : "";
+        registrationClosedTournament.classList.toggle("hidden", !name);
+        showMessage("", "");
+      }
+
+      function showInvalidRegistrationLink() {
+        setSelectedTournament(null);
+        registrationFormCard.classList.add("hidden");
+        registrationClosedCard.classList.add("hidden");
+        tournamentChoicesCard.classList.add("hidden");
+        tournamentDetailsCard.classList.add("hidden");
+        invalidLinkCard.classList.remove("hidden");
+        showMessage("", "");
+      }
+
+      function showTournamentChoices(tournaments) {
+        setSelectedTournament(null);
+        registrationFormCard.classList.add("hidden");
+        registrationClosedCard.classList.add("hidden");
+        invalidLinkCard.classList.add("hidden");
+        tournamentDetailsCard.classList.add("hidden");
+        tournamentChoiceList.replaceChildren();
+        tournaments.forEach(tournament => {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "public-registration-choice";
+          button.dataset.tournamentId = String(tournament.id);
+          const description = [
+            String(tournament.name || "Tournament").trim(),
+            String(tournament.ground || "").trim(),
+            formatTournamentDate(tournament.match_datetime, true),
+            String(tournament.slug || "").trim(),
+          ].filter(Boolean);
+          button.textContent = description.join(" · ");
+          tournamentChoiceList.appendChild(button);
+        });
+        tournamentChoicesCard.classList.remove("hidden");
+      }
+
+      const tournamentColumns = "id,slug,name,ground,match_datetime,registration_fees,auction_date,note,is_active";
 
       function getSbClient() {
         if (!sbClient && window.supabase) {
@@ -139,32 +250,104 @@
         return sbClient;
       }
 
-      async function readRegistrationOpen() {
-        try {
-          const client = getSbClient();
-          if (!client) return null;
-          const { data, error } = await client.from("registration_settings")
-            .select("is_open")
-            .eq("id", 1)
-            .maybeSingle();
-          if (error) throw error;
-          if (!data || typeof data.is_open !== "boolean") return null;
-          return data.is_open;
-        } catch (error) {
-          console.warn("Could not check registration status; keeping the form available.", error);
-          return null;
-        }
+      async function readTournamentBySlug(slug) {
+        const client = getSbClient();
+        if (!client) throw new Error("Supabase is unavailable.");
+        const { data, error } = await client.from("registration_tournaments")
+          .select(tournamentColumns)
+          .eq("slug", slug)
+          .limit(1)
+          .maybeSingle();
+        if (error) throw error;
+        return data || null;
+      }
+
+      async function readTournamentById(id) {
+        const client = getSbClient();
+        if (!client) throw new Error("Supabase is unavailable.");
+        const { data, error } = await client.from("registration_tournaments")
+          .select(tournamentColumns)
+          .eq("id", id)
+          .limit(1)
+          .maybeSingle();
+        if (error) throw error;
+        return data || null;
+      }
+
+      async function readActiveTournaments() {
+        const client = getSbClient();
+        if (!client) throw new Error("Supabase is unavailable.");
+        const { data, error } = await client.from("registration_tournaments")
+          .select(tournamentColumns)
+          .eq("is_active", true)
+          .order("name", { ascending: true });
+        if (error) throw error;
+        return Array.isArray(data) ? data.filter(row => row && row.id != null) : [];
       }
 
       function isRegistrationClosedError(error) {
         const details = [error && error.message, error && error.details, error && error.hint]
           .filter(Boolean).join(" ").toLowerCase();
-        return details.includes("registration") && details.includes("closed");
+        return (details.includes("registration") || details.includes("tournament")) &&
+          (details.includes("closed") || details.includes("inactive") || details.includes("not active"));
       }
 
-      renderTournamentDetails();
-      readRegistrationOpen().then(isOpen => {
-        if (isOpen === false) setRegistrationClosed(true);
+      async function chooseTournament(tournamentId) {
+        try {
+          const tournament = await readTournamentById(tournamentId);
+          if (!tournament) {
+            showInvalidRegistrationLink();
+          } else if (tournament.is_active !== true) {
+            showRegistrationClosed(tournament);
+          } else {
+            showRegistrationForm(tournament);
+          }
+        } catch (error) {
+          console.warn("Could not load the selected tournament.", error);
+          showMessage("Tournament information is temporarily unavailable. Please retry.", "error");
+        }
+      }
+
+      async function initializeRegistration() {
+        try {
+          if (hasTournamentSlug) {
+            if (!requestedTournamentSlug) {
+              showInvalidRegistrationLink();
+              return;
+            }
+            const tournament = await readTournamentBySlug(requestedTournamentSlug);
+            if (!tournament) {
+              showInvalidRegistrationLink();
+            } else if (tournament.is_active !== true) {
+              showRegistrationClosed(tournament);
+            } else {
+              showRegistrationForm(tournament);
+            }
+            return;
+          }
+
+          const activeTournaments = await readActiveTournaments();
+          if (!activeTournaments.length) {
+            showRegistrationClosed();
+          } else if (activeTournaments.length === 1) {
+            showRegistrationForm(activeTournaments[0]);
+          } else {
+            showTournamentChoices(activeTournaments);
+          }
+        } catch (error) {
+          console.warn("Could not load tournament registration details; keeping the form available.", error);
+          registrationClosedCard.classList.add("hidden");
+          tournamentChoicesCard.classList.add("hidden");
+          invalidLinkCard.classList.add("hidden");
+          tournamentDetailsCard.classList.add("hidden");
+          registrationFormCard.classList.remove("hidden");
+        }
+      }
+
+      initializeRegistration();
+      tournamentChoiceList.addEventListener("click", event => {
+        const button = event.target.closest("[data-tournament-id]");
+        if (button) chooseTournament(button.dataset.tournamentId);
       });
 
       function selectRole(role) {
@@ -211,6 +394,43 @@
           };
           image.src = objectUrl;
         });
+      }
+
+      async function resolveTournamentForSubmit() {
+        let tournament = null;
+        if (activeTournamentId != null) {
+          tournament = await readTournamentById(activeTournamentId);
+        } else if (hasTournamentSlug) {
+          if (!requestedTournamentSlug) {
+            showInvalidRegistrationLink();
+            return null;
+          }
+          tournament = await readTournamentBySlug(requestedTournamentSlug);
+        } else {
+          const activeTournaments = await readActiveTournaments();
+          if (activeTournaments.length > 1) {
+            showTournamentChoices(activeTournaments);
+            showMessage("Choose a tournament before registering.", "error");
+            return null;
+          }
+          if (!activeTournaments.length) {
+            showRegistrationClosed();
+            return null;
+          }
+          tournament = activeTournaments[0];
+        }
+
+        if (!tournament) {
+          if (hasTournamentSlug || activeTournamentId != null) showInvalidRegistrationLink();
+          else showRegistrationClosed();
+          return null;
+        }
+        if (tournament.is_active !== true) {
+          showRegistrationClosed(tournament);
+          return null;
+        }
+        showRegistrationForm(tournament);
+        return tournament;
       }
 
       document.querySelectorAll("[data-registration-role]").forEach(button => {
@@ -275,11 +495,14 @@
         showMessage("", "");
         try {
           const client = getSbClient();
+          const submitTournament = await resolveTournamentForSubmit();
+          if (!submitTournament) return;
           const { error } = await client.from("player_registrations").insert({
             name,
             role: selectedRole,
             photo: photoDataUrl,
-            status: "pending"
+            status: "pending",
+            tournament_id: submitTournament.id
           });
           if (error) throw error;
 
@@ -292,10 +515,24 @@
           showMessage("Registered! Add another player", "success");
           nameInput.focus();
         } catch (error) {
-          const isClosed = isRegistrationClosedError(error) || await readRegistrationOpen() === false;
+          let isClosed = isRegistrationClosedError(error);
+          let currentTournament = null;
+          if (!isClosed) {
+            try {
+              if (activeTournamentId != null) {
+                currentTournament = await readTournamentById(activeTournamentId);
+                isClosed = Boolean(currentTournament) && currentTournament.is_active !== true;
+              }
+            } catch (statusError) {
+              console.warn("Could not recheck registration status after a failed submission.", statusError);
+            }
+          }
           if (isClosed) {
             saveFailed = false;
-            setRegistrationClosed(true);
+            showRegistrationClosed(currentTournament || selectedTournament);
+          } else if (activeTournamentId != null && !currentTournament) {
+            saveFailed = false;
+            showInvalidRegistrationLink();
           } else {
             saveFailed = true;
             showMessage(`Could not save registration: ${error.message || "Please retry."}`, "error");

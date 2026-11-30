@@ -337,6 +337,91 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
 .note-text { white-space: pre-wrap; word-break: break-word; }
 .form-actions { display: flex; gap: 10px; }
 .form-actions .btn-primary { flex: 1; padding: 13px; }
+#tournament-form.edit-form {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px;
+}
+#tournament-form .tournament-note-field,
+#tournament-form .form-actions { grid-column: 1 / -1; }
+.tournament-slug-error { min-height: 1em; color: var(--danger); font-size: .75rem; font-weight: 600; text-transform: none; }
+.tournaments-list { display: grid; gap: 14px; }
+.tournament-card {
+  padding: 18px; border: 1px solid var(--line); border-left: 4px solid var(--red);
+  border-radius: 14px; background: #fff; box-shadow: var(--shadow);
+}
+.tournament-card-head {
+  display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 12px; flex-wrap: wrap; margin-bottom: 14px;
+}
+.tournament-card-head h3 { color: var(--red-dark); font-size: 1.25rem; }
+.tournament-status-badge {
+  display: inline-flex; align-items: center; padding: 5px 11px;
+  border-radius: 999px; font-size: .72rem; font-weight: 800;
+}
+.tournament-status-badge.is-open { background: #DCFCE7; color: #166534; }
+.tournament-status-badge.is-closed { background: #E5E7EB; color: #4B5563; }
+.tournament-card-details {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px; margin-bottom: 14px;
+}
+.tournament-card-details > div {
+  min-width: 0; padding: 10px 12px; border-radius: 10px; background: var(--bg);
+}
+.tournament-card-details dt {
+  color: var(--muted); font-size: .68rem; font-weight: 700;
+  letter-spacing: .4px; text-transform: uppercase;
+}
+.tournament-card-details dd {
+  margin-top: 3px; color: var(--ink); font-size: .86rem;
+  font-weight: 600; overflow-wrap: anywhere; white-space: pre-wrap;
+}
+.tournament-registration-link {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+  gap: 7px 12px; margin: -2px 0 14px; padding: 11px 12px;
+  border: 1px solid var(--line); border-radius: 10px; background: #F8FAFC;
+}
+.tournament-registration-link-label { color: var(--muted); font-size: .72rem; font-weight: 800; text-transform: uppercase; }
+.tournament-registration-link-url { min-width: 0; color: var(--red-dark); font-size: .82rem; font-weight: 700; overflow-wrap: anywhere; }
+.tournament-registration-link.is-closed .tournament-registration-link-url { color: #64748B; }
+.tournament-registration-link-actions { display: flex; flex-wrap: wrap; gap: 7px; grid-column: 2; grid-row: 1 / 3; }
+.tournament-registration-link-actions .btn { padding: 7px 11px; font-size: .72rem; text-decoration: none; }
+.tournament-registration-closed-note { grid-column: 1 / -1; color: #64748B; font-size: .75rem; }
+.tournament-registration-link-editor {
+  display: grid; grid-column: 1 / -1; grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end; gap: 8px 10px; padding-top: 10px; border-top: 1px solid var(--line);
+}
+.tournament-registration-link-editor label {
+  display: flex; grid-column: 1 / -1; flex-direction: column; gap: 5px;
+  color: var(--ink); font-size: .75rem; font-weight: 700;
+}
+.tournament-registration-link-editor input {
+  width: 100%; min-height: 38px; padding: 8px 10px;
+  border: 1px solid var(--line); border-radius: 8px; background: #fff;
+  color: var(--ink); font: inherit;
+}
+.tournament-registration-link-editor input:focus {
+  outline: none; border-color: var(--red); box-shadow: 0 0 0 3px rgba(176,32,26,.12);
+}
+.tournament-registration-link-editor .tournament-slug-error { grid-column: 1 / -1; }
+.tournament-registration-link-editor-actions {
+  display: flex; grid-column: 1 / -1; justify-content: flex-end; gap: 7px;
+}
+.tournament-registration-link-editor-actions .btn { padding: 8px 11px; font-size: .72rem; }
+.tournament-card-actions {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; flex-wrap: wrap; padding-top: 12px; border-top: 1px solid var(--line);
+}
+.tournament-active-control {
+  display: inline-flex; align-items: center; gap: 9px;
+  color: var(--ink); font-size: .8rem; font-weight: 700; cursor: pointer;
+}
+.tournament-active-control input {
+  width: 18px; height: 18px; accent-color: var(--green); cursor: pointer;
+}
+.tournament-card-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.tournament-card-buttons .btn { padding: 8px 12px; font-size: .72rem; }
+.tournament-message { min-height: 1.3em; margin: -4px 0 10px; font-size: .82rem; font-weight: 600; }
+.tournament-message.is-success { color: var(--green); }
+.tournament-message.is-error { color: var(--danger); }
 .player-move-dialog {
   width: min(420px, calc(100% - 32px)); border: 0; border-radius: 16px;
   padding: 22px; box-shadow: 0 16px 48px rgba(0,0,0,.24);
@@ -425,10 +510,25 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
   background: var(--white); box-shadow: var(--shadow);
 }
 .public-registration-closed { background: #FEF2F2; text-align: center; }
+.public-registration-details-eyebrow {
+  margin-bottom: 2px; color: var(--muted); font-size: .68rem;
+  font-weight: 800; letter-spacing: .7px; text-transform: uppercase;
+}
 .public-registration-closed h2, .public-registration-details h2 {
   margin-bottom: 12px; color: var(--red-dark); font-size: 1.15rem;
 }
 .public-registration-closed p { margin: 0; color: var(--ink); }
+.public-registration-closed .public-registration-closed-tournament { margin-top: 9px; font-weight: 700; }
+.public-registration-invalid { border-left-color: #64748B; background: #F8FAFC; }
+.public-registration-choice-list { display: grid; gap: 9px; }
+.public-registration-choice {
+  width: 100%; min-height: 46px; padding: 11px 14px; border: 1px solid var(--line);
+  border-radius: 10px; background: #fff; color: var(--ink); font: inherit;
+  font-size: .9rem; font-weight: 700; text-align: left; cursor: pointer;
+}
+.public-registration-choice:hover, .public-registration-choice:focus-visible {
+  border-color: var(--red); background: #FEF2F2; color: var(--red-dark);
+}
 .public-registration-details-list { display: grid; gap: 0; }
 .public-registration-detail-row {
   display: grid; grid-template-columns: 24px minmax(0, 1fr) auto;
@@ -440,6 +540,23 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
 .public-registration-detail-icon { color: var(--red); text-align: center; }
 .public-registration-detail-label { color: var(--muted); font-weight: 600; }
 .public-registration-detail-value { color: var(--ink); font-weight: 700; text-align: right; }
+@media (max-width: 600px) {
+  #tournament-form.edit-form { grid-template-columns: minmax(0, 1fr); }
+  #tournament-form .tournament-note-field,
+  #tournament-form .form-actions { grid-column: 1; }
+  .tournament-registration-link { grid-template-columns: minmax(0, 1fr); }
+  .tournament-registration-link-actions { grid-column: 1; grid-row: auto; }
+  .tournament-registration-link-editor { grid-template-columns: minmax(0, 1fr); }
+  .tournament-registration-link-editor-actions { justify-content: flex-end; }
+  .public-registration-detail-row {
+    grid-template-columns: 24px minmax(0, 1fr); align-items: start;
+  }
+  .public-registration-detail-icon {
+    grid-row: 1 / 3; align-self: start; padding-top: 1px;
+  }
+  .public-registration-detail-label { grid-column: 2; grid-row: 1; }
+  .public-registration-detail-value { grid-column: 2; grid-row: 2; text-align: left; }
+}
 .public-registration-toast {
   position: fixed; z-index: 100000; left: 50%; bottom: 20px;
   width: min(520px, calc(100vw - 28px)); margin: 0; padding: 13px 16px;
@@ -468,48 +585,84 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
 /* ============ PLAYER REGISTRATION REVIEW ============ */
 .registration-review-head { flex-wrap: wrap; }
 .registration-review-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.registration-settings-control {
-  display: flex; align-items: center; gap: 10px; margin: 4px 0 12px;
-  padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px;
-  background: #FFF7F7;
+.registration-management-row {
+  display: grid; grid-template-columns: minmax(240px, 1fr) minmax(270px, 1fr);
+  align-items: end; gap: 14px; margin: 4px 0 12px;
 }
-.registration-settings-label { color: var(--ink); font-weight: 700; }
-.registration-switch { position: relative; display: inline-flex; width: 46px; height: 26px; flex: 0 0 46px; cursor: pointer; }
-.registration-switch input {
-  position: absolute; width: 1px; height: 1px; opacity: 0;
-}
-.registration-switch-track {
-  width: 100%; height: 100%; border-radius: 999px; background: #94A3B8;
-  transition: background .18s ease;
-}
-.registration-switch-track::before {
-  content: ""; position: absolute; top: 4px; left: 4px; width: 18px; height: 18px;
-  border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.25);
-  transition: transform .18s ease;
-}
-.registration-switch input:checked + .registration-switch-track { background: #16A34A; }
-.registration-switch input:checked + .registration-switch-track::before { transform: translateX(20px); }
-.registration-switch input:focus-visible + .registration-switch-track { outline: 3px solid rgba(176,32,26,.25); outline-offset: 2px; }
-.registration-switch input:disabled + .registration-switch-track { opacity: .55; cursor: not-allowed; }
-.registration-status-badge {
-  display: inline-flex; align-items: center; padding: 4px 10px;
-  border-radius: 999px; font-size: .76rem; font-weight: 800;
-}
-.registration-status-badge.is-open { background: #DCFCE7; color: #166534; }
-.registration-status-badge.is-closed { background: #FEE2E2; color: #991B1B; }
-.registration-status-badge.is-unknown { background: #E2E8F0; color: #475569; }
-.registration-settings-message { margin: -4px 0 12px; font-size: .82rem; font-weight: 600; }
-.registration-settings-message.is-info { color: var(--muted); }
-.registration-settings-message.is-success { color: var(--green); }
-.registration-settings-message.is-error { color: var(--danger); }
-.registration-share { display: flex; flex-direction: column; gap: 6px; margin: 4px 0 12px; }
+.registration-share { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .registration-share label { color: var(--muted); font-size: .76rem; font-weight: 700; text-transform: uppercase; }
 .registration-share-row { display: flex; gap: 8px; min-width: 0; }
 .registration-share-row input {
   min-width: 0; flex: 1; padding: 9px 11px;
   border: 1px solid var(--line); border-radius: 9px; font: inherit; font-size: .82rem;
 }
+.registration-toggle-panel {
+  min-width: 0; padding: 10px 12px; border: 1px solid var(--line);
+  border-radius: 10px; background: #fff;
+}
+.registration-toggle-heading { display: flex; align-items: center; gap: 9px; min-height: 28px; flex-wrap: wrap; }
+.registration-toggle-label { color: var(--ink); font-size: .84rem; font-weight: 700; }
+.registration-switch { position: relative; display: inline-flex; width: 42px; height: 24px; cursor: pointer; }
+.registration-switch input {
+  position: absolute; width: 1px; height: 1px; opacity: 0;
+}
+.registration-switch-track {
+  width: 100%; border-radius: 999px; background: #CBD5E1;
+  transition: background .18s ease;
+}
+.registration-switch-track::after {
+  content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px;
+  border-radius: 50%; background: #fff; box-shadow: 0 1px 3px #0003;
+  transition: transform .18s ease;
+}
+.registration-switch input:checked + .registration-switch-track { background: #16A34A; }
+.registration-switch input:checked + .registration-switch-track::after { transform: translateX(18px); }
+.registration-switch input:focus-visible + .registration-switch-track { outline: 3px solid #93C5FD; outline-offset: 2px; }
+.registration-switch input:disabled + .registration-switch-track { opacity: .6; cursor: not-allowed; }
+.registration-state-badge {
+  display: inline-flex; align-items: center; padding: 3px 9px;
+  border-radius: 999px; font-size: .72rem; font-weight: 800;
+}
+.registration-state-badge.is-open { color: #166534; background: #DCFCE7; }
+.registration-state-badge.is-closed { color: #991B1B; background: #FEE2E2; }
+.registration-open-for { margin: 6px 0 0; color: var(--muted); font-size: .78rem; font-weight: 600; }
+.registration-tournament-picker { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; color: var(--muted); font-size: .74rem; font-weight: 700; }
+.registration-tournament-select {
+  width: min(190px, 42vw); min-width: 95px; margin: 0; padding: 6px 8px; border: 1px solid var(--line);
+  border-radius: 8px; background: #fff; color: var(--ink); font: inherit; font-size: .8rem;
+}
+.registration-no-tournaments { margin: 6px 0 0; color: var(--muted); font-size: .76rem; }
+.registration-no-tournaments a { color: var(--red); font-weight: 700; }
+.registration-toggle-message { min-height: 1em; margin: 5px 0 0; font-size: .75rem; font-weight: 600; }
+.registration-toggle-message.is-error { color: var(--danger); }
+.registration-toggle-message.is-success { color: var(--green); }
 .registration-message { min-height: 1.3em; margin: 4px 0 10px; font-size: .84rem; font-weight: 600; }
+.approved-player-recovery-results {
+  margin: 0 0 12px; padding: 11px 14px; border: 1px solid var(--line);
+  border-radius: 10px; background: #F8FAFC; color: var(--ink); font-size: .84rem;
+}
+.approved-player-recovery-results > p:first-child { margin-bottom: 5px; font-weight: 700; }
+.approved-player-recovery-results ul { margin: 0; padding-left: 20px; }
+.approved-player-recovery-warning { margin-top: 6px; color: var(--danger); }
+.registrations-loading-skeleton { display: grid; gap: 10px; min-height: 258px; }
+.registration-skeleton-card {
+  display: grid; grid-template-columns: 58px minmax(100px, 1fr); grid-template-rows: 18px 14px;
+  align-content: center; column-gap: 12px; row-gap: 7px; min-height: 76px; padding: 10px;
+  border: 1px solid var(--line); border-radius: 12px; background: #fff;
+}
+.registration-skeleton-card span, .registration-skeleton-card i {
+  display: block; border-radius: 7px; background: linear-gradient(90deg, #E5E7EB 25%, #F3F4F6 50%, #E5E7EB 75%);
+  background-size: 220% 100%; animation: registration-skeleton-shimmer 1.3s ease-in-out infinite;
+}
+.registration-skeleton-card span { grid-row: 1 / 3; width: 58px; height: 58px; border-radius: 10px; }
+.registration-skeleton-card i:first-of-type { width: min(230px, 90%); }
+.registration-skeleton-card i:last-of-type { width: min(160px, 70%); }
+.registrations-load-error {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin: 4px 0 12px; padding: 11px 13px; border: 1px solid #FECACA;
+  border-radius: 10px; background: #FEF2F2; color: #991B1B; font-size: .84rem; font-weight: 700;
+}
+@keyframes registration-skeleton-shimmer { to { background-position: -220% 0; } }
 .player-registration-card { flex-wrap: wrap; align-items: center; }
 .player-registration-photo {
   width: 68px; height: 68px; flex: 0 0 68px; object-fit: cover;
@@ -538,6 +691,15 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
 }
 .registration-edit-message { color: var(--danger); font-size: .8rem; }
 .registration-edit-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+@media (max-width: 700px) {
+  .registration-management-row { grid-template-columns: minmax(0, 1fr); align-items: stretch; }
+  .registrations-load-error { align-items: flex-start; flex-direction: column; }
+  .registration-tournament-picker { margin-left: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .registration-switch-track, .registration-switch-track::after { transition: none; }
+  .registration-skeleton-card span, .registration-skeleton-card i { animation: none; }
+}
 .registration-edit-actions .btn { flex: 1; }
 
 /* ============ ITEM LISTS ============ */

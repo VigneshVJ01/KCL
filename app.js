@@ -21,7 +21,11 @@ const SUPABASE_CONFIG = {
 };
 
 let sbClient = null;
+let supabaseClientPromise = null;
 let remoteSnapshot = null;
+let registrationRowsMemoryCache = null;
+let tournamentRegistrationStateLoading = true;
+const REGISTRATION_CACHE_KEY = "kclwind_registration_cache_v1";
 
 function loadScript(src) {
   return new Promise((resolve, reject) => {
@@ -31,9 +35,33 @@ function loadScript(src) {
   });
 }
 
+function getSupabaseClient() {
+  if (sbClient) return Promise.resolve(sbClient);
+  const c = SUPABASE_CONFIG;
+  if (!c.url || c.url.startsWith("PASTE")) return Promise.resolve(null);
+  if (!supabaseClientPromise) {
+    supabaseClientPromise = (async () => {
+      if (!window.supabase) await loadScript("https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2");
+      if (!window.supabase) throw new Error("Supabase library did not load.");
+      return window.supabase.createClient(c.url, c.anonKey);
+    })().then(client => {
+      sbClient = client;
+      return client;
+    }).catch(error => {
+      supabaseClientPromise = null;
+      throw error;
+    });
+  }
+  return supabaseClientPromise.then(client => {
+    sbClient = client;
+    return client;
+  });
+}
+
 function isEmptyDB(d) {
   return !(d.teams || []).length && !(d.players || []).length && !(d.links || []).length &&
-    !(d.notes || []).length && !(d.tournament && d.tournament.name) && !(d.auction && d.auction.name);
+    !(d.notes || []).length && !(d.tournaments || []).length &&
+    !(d.tournament && d.tournament.name) && !(d.auction && d.auction.name);
 }
 
 // Union of local+remote matches by id (remote wins on conflict); tombstoned ids stay deleted
@@ -48,24 +76,23 @@ function mergeTombstones(a, b) {
 }
 
 async function initRemoteDB() {
-  const c = SUPABASE_CONFIG;
-  if (!c.url || c.url.startsWith("PASTE")) return; // not configured → localStorage only
+  let client = null;
   try {
-    await loadScript("https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2");
-    sbClient = window.supabase.createClient(c.url, c.anonKey);
-    const { data, error } = await sbClient
+    client = await getSupabaseClient();
+    if (!client) return; // not configured → localStorage only
+    const { data, error } = await client
       .from("app_state").select("data").eq("id", 1).maybeSingle();
     if (error) throw error;
     if (data && data.data) {
       if (isEmptyDB(data.data) && !isEmptyDB(db)) {
         // Remote got wiped (e.g. empty seed from a fresh device) but this
         // browser still has data → restore remote from local.
-        await sbClient.from("app_state").upsert({ id: 1, data: db });
+        await client.from("app_state").upsert({ id: 1, data: db });
         remoteSnapshot = db;
       } else if (data.data._ts && (db._ts || 0) > data.data._ts && !isEmptyDB(db)) {
         // Remote is older than our last local save, and local actually has
         // records → local wins. An empty browser must not wipe the shared DB.
-        await sbClient.from("app_state").upsert({ id: 1, data: db });
+        await client.from("app_state").upsert({ id: 1, data: db });
         remoteSnapshot = db;
       } else {
         const tomb = new Set(mergeTombstones(db.deletedMatches, data.data.deletedMatches));
@@ -75,18 +102,30 @@ async function initRemoteDB() {
           else if (k === "deletedMatches") db.deletedMatches = [...tomb];
           else if (k in db) db[k] = data.data[k];
         });
+        if (!Array.isArray(data.data.tournaments) && data.data.tournament &&
+            typeof data.data.tournament === "object") {
+          db.tournaments = [];
+        }
         if (data.data._ts) db._ts = Math.max(db._ts || 0, data.data._ts);
         // Heal remote if local had matches remote was missing
         if ((db.matches || []).length !== (data.data.matches || []).length) {
-          sbClient.from("app_state").upsert({ id: 1, data: db }).then(() => {});
+          client.from("app_state").upsert({ id: 1, data: db }).then(() => {});
         }
         remoteSnapshot = db;
       }
     } else if (!isEmptyDB(db)) {
       // No remote row yet — seed it, but ONLY if local actually has data
       // (prevents a fresh device from wiping the shared DB with emptiness).
-      await sbClient.from("app_state").upsert({ id: 1, data: db });
+      await client.from("app_state").upsert({ id: 1, data: db });
       remoteSnapshot = db;
+    }
+    if (document.getElementById("tournaments-list") ||
+        document.getElementById("registrations-section")) {
+      try {
+        await reconcileTournamentRegistrationState(client);
+      } catch (error) {
+        console.warn("Could not reconcile tournament registration state.", error);
+      }
     }
     // Cache the merged snapshot locally so the next visit paints instantly
     // from this cache — no network wait; the remote is still re-checked
@@ -121,6 +160,7 @@ if (session.role !== "owner" && isOwnerOnlyPage) {
 
 const defaultDB = {
   tournament: { name: "", ground: "", datetime: "" },
+  tournaments: [],
   auction: { name: "", datetime: "", tournament: "", live: false, liveAt: null, soldPlayers: [], unsoldPlayers: [] },
   myTournament: { team: "", captain: "", budget: 0 },
   myAuction: { team: "", purse: 0, status: "Registered" },
@@ -181,6 +221,217 @@ const db = loadDB();
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function slugifyTournamentName(value) {
+  return String(value || "").trim().toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "") || "tournament";
+}
+
+function uniqueTournamentSlug(value, tournaments, excludedId = "") {
+  const base = slugifyTournamentName(value);
+  const used = new Set((Array.isArray(tournaments) ? tournaments : [])
+    .filter(tournament => tournament && String(tournament.id) !== String(excludedId))
+    .map(tournament => String(tournament.slug || "").toLowerCase()));
+  let slug = base;
+  let suffix = 2;
+  while (used.has(slug)) slug = `${base}-${suffix++}`;
+  return slug;
+}
+
+function getTournamentSlugError(value, tournaments, excludedId = "") {
+  const slug = String(value || "").trim();
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) {
+    return "Use lowercase letters, numbers and single hyphens only.";
+  }
+  if ((Array.isArray(tournaments) ? tournaments : []).some(tournament =>
+    String(tournament.id) !== String(excludedId) &&
+    String(tournament.slug || "").toLowerCase() === slug.toLowerCase())) {
+    return "This registration link name is already in use.";
+  }
+  return "";
+}
+
+function normalizeTournaments() {
+  let changed = false;
+  let migrated = false;
+  if (!Array.isArray(db.tournaments)) {
+    db.tournaments = [];
+    changed = true;
+  }
+
+  const normalized = [];
+  const ids = new Set();
+  const slugs = new Set();
+  db.tournaments.forEach(raw => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      changed = true;
+      return;
+    }
+    const updates = {};
+    let id = raw.id == null || raw.id === "" ? uid() : String(raw.id);
+    if (ids.has(id)) id = uid();
+    ids.add(id);
+    if (raw.id !== id) updates.id = id;
+    ["name", "ground", "datetime", "registrationFees", "auctionDate", "note"].forEach(field => {
+      const value = raw[field] == null ? "" : String(raw[field]);
+      if (raw[field] !== value) updates[field] = value;
+    });
+    const slugBase = slugifyTournamentName(raw.name);
+    let slug = String(raw.slug || "").trim().toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "-").replace(/-+/g, "-").replace(/^-+|-+$/g, "") || slugBase;
+    const baseSlug = slug;
+    let suffix = 2;
+    while (slugs.has(slug)) slug = `${baseSlug}-${suffix++}`;
+    slugs.add(slug);
+    if (raw.slug !== slug) updates.slug = slug;
+    if (typeof raw.active !== "boolean") updates.active = normalized.length === 0;
+    let tournament = Object.keys(updates).length ? { ...raw, ...updates } : raw;
+    if (Object.keys(updates).length) changed = true;
+    normalized.push(tournament);
+  });
+
+  if (!normalized.length && db.tournament && typeof db.tournament === "object" &&
+      [db.tournament.name, db.tournament.ground, db.tournament.datetime].some(value => String(value || "").trim())) {
+    const legacy = db.tournament;
+    normalized.push({
+      ...legacy,
+      id: legacy.id == null || legacy.id === "" ? uid() : String(legacy.id),
+      name: String(legacy.name || ""),
+      ground: String(legacy.ground || ""),
+      datetime: String(legacy.datetime || ""),
+      registrationFees: String(legacy.registrationFees || ""),
+      auctionDate: String(legacy.auctionDate || ""),
+      note: String(legacy.note || ""),
+      slug: uniqueTournamentSlug(legacy.slug || legacy.name, normalized),
+      active: typeof legacy.active === "boolean" ? legacy.active : true,
+    });
+    changed = true;
+    migrated = true;
+  }
+
+  if (changed) db.tournaments = normalized;
+
+  const primary = normalized[0] || structuredClone(defaultDB.tournament);
+  if (JSON.stringify(db.tournament || {}) !== JSON.stringify(primary)) changed = true;
+  db.tournament = primary;
+  return { changed, migrated };
+}
+
+function publicTournamentRow(tournament) {
+  return {
+    id: String(tournament.id),
+    name: tournament.name || "",
+    slug: tournament.slug || slugifyTournamentName(tournament.name),
+    ground: tournament.ground || "",
+    match_datetime: tournament.datetime || "",
+    registration_fees: tournament.registrationFees || "",
+    auction_date: tournament.auctionDate || "",
+    note: tournament.note || "",
+    is_active: tournament.active === true,
+    updated_at: new Date().toISOString(),
+  };
+}
+
+async function syncPublicTournaments(tournaments) {
+  const client = sbClient || await getSupabaseClient();
+  if (!client) throw new Error("Supabase is unavailable. Check the connection and retry.");
+  if (!tournaments.length) return;
+  const rows = tournaments.map(publicTournamentRow)
+    .sort((left, right) => Number(left.is_active) - Number(right.is_active));
+  const { error } = await client.from("registration_tournaments")
+    .upsert(rows, { onConflict: "id" });
+  if (error) throw error;
+}
+
+async function deletePublicTournament(id) {
+  const client = sbClient || await getSupabaseClient();
+  if (!client) throw new Error("Supabase is unavailable. Check the connection and retry.");
+  const { error } = await client.from("registration_tournaments").delete().eq("id", id);
+  if (error) throw error;
+}
+
+function getLastOpenTournamentId() {
+  try { return localStorage.getItem("kclwind_last_open_tournament_id") || ""; }
+  catch { return ""; }
+}
+
+function rememberOpenTournament(id) {
+  try { localStorage.setItem("kclwind_last_open_tournament_id", String(id)); }
+  catch {}
+}
+
+async function setTournamentRegistration(tournamentId, isOpen) {
+  if (!session || session.role !== "admin") {
+    throw new Error("Only an admin can change registration status.");
+  }
+  const selected = db.tournaments.find(tournament =>
+    String(tournament.id) === String(tournamentId));
+  if (!selected) throw new Error("Tournament not found. Refresh and retry.");
+
+  const nextTournaments = db.tournaments.map(tournament => {
+    const active = String(tournament.id) === String(selected.id)
+      ? isOpen === true : tournament.active === true;
+    return tournament.active === active ? tournament : { ...tournament, active };
+  });
+  const changedTournaments = nextTournaments.filter((tournament, index) =>
+    tournament !== db.tournaments[index]);
+  if (!changedTournaments.length) {
+    if (isOpen) rememberOpenTournament(selected.id);
+    return false;
+  }
+
+  await syncPublicTournaments(changedTournaments);
+  db.tournaments = nextTournaments;
+  db.tournament = db.tournaments[0] || structuredClone(defaultDB.tournament);
+  if (isOpen) rememberOpenTournament(selected.id);
+  saveDB(db);
+  renderTournamentCards();
+  window.__renderRegistrationSettings?.();
+  return true;
+}
+
+async function reconcileTournamentRegistrationState(client) {
+  const { data, error } = await client.from("registration_tournaments")
+    .select("id,name,slug,ground,match_datetime,registration_fees,auction_date,note,is_active,updated_at");
+  if (error) throw error;
+  if (!Array.isArray(data) || !data.length) return false;
+
+  const publicRows = new Map(data.filter(row => row && row.id != null)
+    .map(row => [String(row.id), row]));
+  let changed = false;
+  const tournaments = (Array.isArray(db.tournaments) ? db.tournaments : []).map(tournament => {
+    const row = publicRows.get(String(tournament.id));
+    if (!row) return tournament;
+    publicRows.delete(String(tournament.id));
+    const active = row.is_active === true;
+    if (tournament.active === active) return tournament;
+    changed = true;
+    return { ...tournament, active };
+  });
+
+  publicRows.forEach((row, id) => {
+    if (row.is_active !== true) return;
+    tournaments.push({
+      id,
+      name: String(row.name || ""),
+      slug: String(row.slug || ""),
+      ground: String(row.ground || ""),
+      datetime: String(row.match_datetime || ""),
+      registrationFees: String(row.registration_fees || ""),
+      auctionDate: String(row.auction_date || ""),
+      note: String(row.note || ""),
+      active: true,
+    });
+    changed = true;
+  });
+  if (!changed) return false;
+
+  db.tournaments = tournaments;
+  db.tournament = db.tournaments[0] || structuredClone(defaultDB.tournament);
+  saveDB(db);
+  return true;
+}
 
 function getTeamSquad(teamName, data = db) {
   return (data && Array.isArray(data.players) ? data.players : [])
@@ -694,6 +945,7 @@ const fmtDT = (iso) => {
 };
 const toLocalInput = (iso) => {
   if (!iso) return "";
+  if (/^\d{4}-\d{2}-\d{2}$/.test(String(iso))) return `${iso}T00:00`;
   const d = new Date(iso);
   if (isNaN(d)) return "";
   const pad = n => String(n).padStart(2, "0");
@@ -701,6 +953,456 @@ const toLocalInput = (iso) => {
 };
 
 /* ---------- Tournament & Auction sections ---------- */
+
+function getTournamentRegistrationUrl(tournament) {
+  const url = new URL("register.html", window.location.href);
+  url.searchParams.set("t", String(tournament.slug || ""));
+  return url.href;
+}
+
+function renderTournamentCards() {
+  const list = document.getElementById("tournaments-list");
+  if (!list) return;
+  const canManage = session && session.role === "admin";
+  list.replaceChildren();
+  if (!db.tournaments.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+    empty.textContent = "No tournaments have been added yet.";
+    list.appendChild(empty);
+    return;
+  }
+
+  db.tournaments.forEach(tournament => {
+    const card = document.createElement("article");
+    card.className = "tournament-card";
+    card.dataset.tournamentId = String(tournament.id);
+
+    const header = document.createElement("div");
+    header.className = "tournament-card-head";
+    const title = document.createElement("h3");
+    title.textContent = tournament.name || "Untitled tournament";
+    const status = document.createElement("span");
+    status.className = `tournament-status-badge ${tournament.active ? "is-open" : "is-closed"}`;
+    status.textContent = tournament.active ? "Open for registration" : "Registration closed";
+    header.append(title, status);
+    card.appendChild(header);
+
+    const details = document.createElement("dl");
+    details.className = "tournament-card-details";
+    [
+      ["Ground", tournament.ground],
+      ["Date & Time", tournament.datetime ? fmtDT(tournament.datetime) : ""],
+      ["Registration Fees", tournament.registrationFees],
+      ["Auction Date", tournament.auctionDate ? fmtDT(tournament.auctionDate) : ""],
+      ["Additional Note", tournament.note],
+    ].forEach(([labelText, valueText]) => {
+      const row = document.createElement("div");
+      const label = document.createElement("dt");
+      label.textContent = labelText;
+      const value = document.createElement("dd");
+      value.textContent = valueText || "—";
+      row.append(label, value);
+      details.appendChild(row);
+    });
+    card.appendChild(details);
+
+    const registrationLink = getTournamentRegistrationUrl(tournament);
+    const linkPanel = document.createElement("div");
+    linkPanel.className = `tournament-registration-link${tournament.active ? "" : " is-closed"}`;
+    const linkLabel = document.createElement("span");
+    linkLabel.className = "tournament-registration-link-label";
+    linkLabel.textContent = "Registration link";
+    const linkUrl = document.createElement("span");
+    linkUrl.className = "tournament-registration-link-url";
+    linkUrl.textContent = registrationLink;
+    const linkActions = document.createElement("div");
+    linkActions.className = "tournament-registration-link-actions";
+    const copyButton = document.createElement("button");
+    copyButton.type = "button";
+    copyButton.className = "btn btn-edit";
+    copyButton.textContent = "Copy";
+    copyButton.dataset.registrationLinkCopy = registrationLink;
+    linkActions.appendChild(copyButton);
+    let linkEditor = null;
+    if (canManage) {
+      const editLinkButton = document.createElement("button");
+      editLinkButton.type = "button";
+      editLinkButton.className = "btn btn-edit";
+      editLinkButton.textContent = "Edit";
+      editLinkButton.dataset.registrationLinkEdit = "";
+      linkActions.appendChild(editLinkButton);
+      linkEditor = document.createElement("form");
+      linkEditor.className = "tournament-registration-link-editor hidden";
+      linkEditor.noValidate = true;
+      linkEditor.dataset.registrationLinkEditor = "";
+      const slugLabel = document.createElement("label");
+      slugLabel.textContent = "Registration Link Name";
+      const slugInput = document.createElement("input");
+      slugInput.type = "text";
+      slugInput.maxLength = 100;
+      slugInput.required = true;
+      slugInput.autocomplete = "off";
+      slugInput.value = tournament.slug || "";
+      slugInput.dataset.registrationLinkSlug = "";
+      slugLabel.appendChild(slugInput);
+      const slugError = document.createElement("span");
+      slugError.className = "tournament-slug-error";
+      slugError.dataset.registrationLinkError = "";
+      slugError.setAttribute("aria-live", "polite");
+      const editorActions = document.createElement("div");
+      editorActions.className = "tournament-registration-link-editor-actions";
+      const saveLinkButton = document.createElement("button");
+      saveLinkButton.type = "submit";
+      saveLinkButton.className = "btn btn-primary";
+      saveLinkButton.textContent = "Save Link";
+      const cancelLinkButton = document.createElement("button");
+      cancelLinkButton.type = "button";
+      cancelLinkButton.className = "btn btn-cancel";
+      cancelLinkButton.textContent = "Cancel";
+      cancelLinkButton.dataset.registrationLinkCancel = "";
+      editorActions.append(saveLinkButton, cancelLinkButton);
+      linkEditor.append(slugLabel, slugError, editorActions);
+    } else {
+      const openLink = document.createElement("a");
+      openLink.className = "btn btn-edit";
+      openLink.href = registrationLink;
+      openLink.target = "_blank";
+      openLink.rel = "noopener noreferrer";
+      openLink.textContent = "Open";
+      linkActions.appendChild(openLink);
+    }
+    linkPanel.append(linkLabel, linkUrl, linkActions);
+    if (linkEditor) linkPanel.appendChild(linkEditor);
+    if (!tournament.active) {
+      const closedNote = document.createElement("small");
+      closedNote.className = "tournament-registration-closed-note";
+      closedNote.textContent = "Closed: players will see 'Registration is closed'.";
+      linkPanel.appendChild(closedNote);
+    }
+    card.appendChild(linkPanel);
+
+    if (canManage) {
+      const actions = document.createElement("div");
+      actions.className = "tournament-card-actions";
+      const toggleLabel = document.createElement("label");
+      toggleLabel.className = "tournament-active-control";
+      const toggle = document.createElement("input");
+      toggle.type = "checkbox";
+      toggle.role = "switch";
+      toggle.checked = tournament.active === true;
+      toggle.disabled = tournamentOperationBusy || tournamentRegistrationStateLoading;
+      toggle.setAttribute("aria-label", `Open ${tournament.name || "tournament"} for registration`);
+      toggle.dataset.tournamentActive = "";
+      toggleLabel.append(toggle, document.createTextNode("Open for registration"));
+
+      const buttons = document.createElement("div");
+      buttons.className = "tournament-card-buttons";
+      [["edit", "Edit", "btn-edit"], ["delete", "Delete", "btn-cancel"]].forEach(([action, text, className]) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = `btn ${className}`;
+        button.textContent = text;
+        button.dataset.tournamentAction = action;
+        button.disabled = tournamentOperationBusy;
+        buttons.appendChild(button);
+      });
+      actions.append(toggleLabel, buttons);
+      card.appendChild(actions);
+    }
+    list.appendChild(card);
+  });
+}
+
+let tournamentOperationBusy = false;
+
+function bindTournamentsPage() {
+  const list = document.getElementById("tournaments-list");
+  const form = document.getElementById("tournament-form");
+  const addButton = document.getElementById("add-tournament");
+  const cancelButton = document.getElementById("cancel-tournament");
+  const message = document.getElementById("tournament-message");
+  if (!list || !form || !addButton || !cancelButton || !message) return;
+
+  const canManage = session && session.role === "admin";
+  addButton.classList.toggle("hidden", !canManage);
+  let editingTournamentId = "";
+
+  const setMessage = (text, kind = "") => {
+    message.textContent = text;
+    message.className = `tournament-message${kind ? ` is-${kind}` : ""}`;
+  };
+  const closeForm = () => {
+    editingTournamentId = "";
+    form.elements.slug.setCustomValidity("");
+    document.getElementById("tournament-slug-error").textContent = "";
+    form.reset();
+    form.classList.add("hidden");
+    list.classList.remove("hidden");
+    addButton.classList.toggle("hidden", !canManage);
+  };
+  const openForm = tournament => {
+    if (!canManage || tournamentOperationBusy) return;
+    form.reset();
+    editingTournamentId = tournament ? String(tournament.id) : "";
+    form.elements.name.value = tournament?.name || "";
+    form.elements.slug.value = tournament?.slug ||
+      uniqueTournamentSlug(tournament?.name || "", db.tournaments, tournament?.id || "");
+    form.elements.ground.value = tournament?.ground || "";
+    form.elements.datetime.value = toLocalInput(tournament?.datetime || "");
+    form.elements.registrationFees.value = tournament?.registrationFees || "";
+    form.elements.auctionDate.value = toLocalInput(tournament?.auctionDate || "");
+    form.elements.note.value = tournament?.note || "";
+    form.elements.slug.dataset.edited = tournament ? "true" : "false";
+    validateSlug();
+    form.querySelector('[type="submit"]').textContent = tournament ? "Save Changes" : "Save Tournament";
+    form.classList.remove("hidden");
+    list.classList.add("hidden");
+    addButton.classList.add("hidden");
+    setMessage("");
+    form.elements.name.focus();
+  };
+
+  const validateSlug = () => {
+    const slugInput = form.elements.slug;
+    const errorEl = document.getElementById("tournament-slug-error");
+    const error = getTournamentSlugError(slugInput.value, db.tournaments, editingTournamentId);
+    slugInput.setCustomValidity(error);
+    errorEl.textContent = error;
+    return !error;
+  };
+
+  form.elements.name.addEventListener("input", () => {
+    if (form.elements.slug.dataset.edited !== "true") {
+      form.elements.slug.value = uniqueTournamentSlug(
+        form.elements.name.value, db.tournaments, editingTournamentId
+      );
+    }
+    validateSlug();
+  });
+  form.elements.slug.addEventListener("input", () => {
+    form.elements.slug.dataset.edited = "true";
+    validateSlug();
+  });
+
+  addButton.addEventListener("click", () => openForm(null));
+  cancelButton.addEventListener("click", closeForm);
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (!canManage || tournamentOperationBusy) return;
+    if (!validateSlug()) {
+      form.elements.slug.focus();
+      return;
+    }
+    const formData = new FormData(form);
+    const existing = db.tournaments.find(tournament => String(tournament.id) === editingTournamentId);
+    const toISO = value => value ? new Date(value).toISOString() : "";
+    const tournament = {
+      id: existing ? existing.id : uid(),
+      name: String(formData.get("name") || "").trim(),
+      slug: String(formData.get("slug") || "").trim(),
+      ground: String(formData.get("ground") || "").trim(),
+      datetime: toISO(formData.get("datetime")),
+      registrationFees: String(formData.get("registrationFees") || "").trim(),
+      auctionDate: toISO(formData.get("auctionDate")),
+      note: String(formData.get("note") || "").trim(),
+      active: existing ? existing.active === true : db.tournaments.length === 0,
+    };
+
+    tournamentOperationBusy = true;
+    renderTournamentCards();
+    form.querySelector('[type="submit"]').disabled = true;
+    try {
+      await syncPublicTournaments([tournament]);
+      db.tournaments = existing
+        ? db.tournaments.map(item => String(item.id) === editingTournamentId ? tournament : item)
+        : [...db.tournaments, tournament];
+      db.tournament = db.tournaments[0] || structuredClone(defaultDB.tournament);
+      saveDB(db);
+      closeForm();
+      renderTournamentCards();
+      setMessage(existing ? "Tournament updated." : "Tournament added.", "success");
+    } catch (error) {
+      setMessage(`Could not save tournament: ${error.message || "Please retry."}`, "error");
+    } finally {
+      tournamentOperationBusy = false;
+      form.querySelector('[type="submit"]').disabled = false;
+      renderTournamentCards();
+    }
+  });
+
+  list.addEventListener("click", async event => {
+    const copyButton = event.target.closest("[data-registration-link-copy]");
+    if (copyButton) {
+      const url = copyButton.dataset.registrationLinkCopy;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(url);
+        } else {
+          const input = document.createElement("textarea");
+          input.value = url;
+          input.style.position = "fixed";
+          input.style.opacity = "0";
+          document.body.appendChild(input);
+          input.select();
+          const copied = document.execCommand("copy");
+          input.remove();
+          if (!copied) throw new Error("Copy is unavailable in this browser.");
+        }
+        setMessage("Registration link copied.", "success");
+      } catch (error) {
+        setMessage(`Could not copy the registration link: ${error.message || "Please copy it manually."}`, "error");
+      }
+      return;
+    }
+    const editLinkButton = event.target.closest("[data-registration-link-edit]");
+    if (editLinkButton && canManage && !tournamentOperationBusy) {
+      const card = editLinkButton.closest("[data-tournament-id]");
+      const editor = card && card.querySelector("[data-registration-link-editor]");
+      if (editor) {
+        const input = editor.querySelector("[data-registration-link-slug]");
+        const error = editor.querySelector("[data-registration-link-error]");
+        input.setCustomValidity("");
+        error.textContent = "";
+        editor.classList.remove("hidden");
+        input.focus();
+        input.select();
+      }
+      return;
+    }
+    const cancelLinkButton = event.target.closest("[data-registration-link-cancel]");
+    if (cancelLinkButton) {
+      const editor = cancelLinkButton.closest("[data-registration-link-editor]");
+      if (editor) editor.classList.add("hidden");
+      return;
+    }
+    const button = event.target.closest("[data-tournament-action]");
+    if (!button || !canManage || tournamentOperationBusy) return;
+    const card = button.closest("[data-tournament-id]");
+    const tournament = card && db.tournaments.find(item => String(item.id) === card.dataset.tournamentId);
+    if (!tournament) return;
+    if (button.dataset.tournamentAction === "edit") {
+      openForm(tournament);
+      return;
+    }
+    if (button.dataset.tournamentAction !== "delete" ||
+        !window.confirm(`Delete "${tournament.name || "this tournament"}"?`)) return;
+
+    tournamentOperationBusy = true;
+    renderTournamentCards();
+    try {
+      await deletePublicTournament(tournament.id);
+      db.tournaments = db.tournaments.filter(item => String(item.id) !== String(tournament.id));
+      db.tournament = db.tournaments[0] || structuredClone(defaultDB.tournament);
+      saveDB(db);
+      renderTournamentCards();
+      setMessage("Tournament deleted.", "success");
+    } catch (error) {
+      setMessage(`Could not delete tournament: ${error.message || "Please retry."}`, "error");
+    } finally {
+      tournamentOperationBusy = false;
+      renderTournamentCards();
+    }
+  });
+
+  list.addEventListener("input", event => {
+    const input = event.target.closest("[data-registration-link-slug]");
+    if (!input) return;
+    const card = input.closest("[data-tournament-id]");
+    const tournament = card && db.tournaments.find(item =>
+      String(item.id) === card.dataset.tournamentId);
+    const error = getTournamentSlugError(input.value, db.tournaments, tournament?.id || "");
+    input.setCustomValidity(error);
+    const errorElement = card && card.querySelector("[data-registration-link-error]");
+    if (errorElement) errorElement.textContent = error;
+  });
+
+  list.addEventListener("submit", async event => {
+    const editor = event.target.closest("[data-registration-link-editor]");
+    if (!editor) return;
+    event.preventDefault();
+    if (!canManage || tournamentOperationBusy) return;
+
+    const card = editor.closest("[data-tournament-id]");
+    const tournament = card && db.tournaments.find(item =>
+      String(item.id) === card.dataset.tournamentId);
+    const input = editor.querySelector("[data-registration-link-slug]");
+    const errorElement = editor.querySelector("[data-registration-link-error]");
+    const slug = String(input.value || "").trim();
+    const error = getTournamentSlugError(slug, db.tournaments, tournament?.id || "");
+    input.setCustomValidity(error);
+    errorElement.textContent = error;
+    if (!tournament || error) {
+      input.focus();
+      return;
+    }
+    if (slug === String(tournament.slug || "")) {
+      editor.classList.add("hidden");
+      return;
+    }
+
+    const updatedTournament = { ...tournament, slug };
+    const saveButton = editor.querySelector('[type="submit"]');
+    let saved = false;
+    tournamentOperationBusy = true;
+    input.disabled = true;
+    saveButton.disabled = true;
+    try {
+      await syncPublicTournaments([updatedTournament]);
+      db.tournaments = db.tournaments.map(item =>
+        String(item.id) === String(updatedTournament.id) ? updatedTournament : item);
+      db.tournament = db.tournaments[0] || structuredClone(defaultDB.tournament);
+      saveDB(db);
+      setMessage("Registration link updated.", "success");
+      saved = true;
+    } catch (error) {
+      errorElement.textContent = `Could not save registration link: ${error.message || "Please retry."}`;
+      setMessage("Could not save registration link. Please retry.", "error");
+    } finally {
+      tournamentOperationBusy = false;
+      if (saved) {
+        renderTournamentCards();
+      } else {
+        input.disabled = false;
+        saveButton.disabled = false;
+      }
+    }
+  });
+
+  list.addEventListener("change", async event => {
+    const toggle = event.target.closest("[data-tournament-active]");
+    if (!toggle || !canManage || tournamentOperationBusy) return;
+    const card = toggle.closest("[data-tournament-id]");
+    const selected = card && db.tournaments.find(item => String(item.id) === card.dataset.tournamentId);
+    if (!selected) return;
+
+    const shouldActivate = toggle.checked;
+    if (selected.active && !shouldActivate &&
+        !window.confirm(`Close registration for "${selected.name || "this tournament"}"?`)) {
+      toggle.checked = true;
+      return;
+    }
+
+    tournamentOperationBusy = true;
+    toggle.disabled = true;
+    setMessage("");
+    try {
+      await setTournamentRegistration(selected.id, shouldActivate);
+      const current = db.tournaments.find(item => String(item.id) === String(selected.id));
+      setMessage(current && current.active
+        ? "Registration opened for this tournament."
+        : "Registration closed for this tournament.", "success");
+    } catch (error) {
+      setMessage(`Could not update registration status: ${error.message || "Please retry."}`, "error");
+    } finally {
+      tournamentOperationBusy = false;
+      renderTournamentCards();
+    }
+  });
+
+  window.__renderTournamentCards = renderTournamentCards;
+  renderTournamentCards();
+}
 
 function renderDetails(section, dbKey, data) {
   const view = document.getElementById(`${section}-view`);
@@ -4121,9 +4823,9 @@ function tournamentPlayerRows() {
 
 /* ---------- Live sync: viewers/owners see updates without refresh ---------- */
 let lastRemoteJSON = "";
-function applyRemoteData(data) {
+function applyRemoteData(data, source = "remote") {
   if (!data || typeof data !== "object") return;
-  if (data._client && data._client === CLIENT_ID) {
+  if (data._client && data._client === CLIENT_ID && source !== "storage") {
     if (!((data._ts || 0) && (db._ts || 0) > (data._ts || 0))) {
       observeMatchCelebrations(data.matches);
       updateRequiredRunsTracker(data.matches);
@@ -4147,11 +4849,14 @@ function applyRemoteData(data) {
     else if (k === "deletedMatches") db.deletedMatches = [...tomb];
     else if (k in db) db[k] = data[k];
   });
+  normalizeTournaments();
   observeMatchCelebrations(db.matches);
   updateRequiredRunsTracker();
   window.__renderMatch?.();
   window.__renderMatches?.();
   window.__renderStandings?.();
+  window.__renderTournamentCards?.();
+  window.__renderRegistrationSettings?.();
 }
 function startLiveSync() {
   if (sbClient) {
@@ -4164,12 +4869,13 @@ function startLiveSync() {
   } else {
     // localStorage fallback — same-browser tabs / no Supabase
     setInterval(() => {
-      try { applyRemoteData(JSON.parse(localStorage.getItem(DB_KEY))); } catch {}
+      try { applyRemoteData(JSON.parse(localStorage.getItem(DB_KEY)), "storage"); } catch {}
     }, 1500);
-    window.addEventListener("storage", () => {
-      try { applyRemoteData(JSON.parse(localStorage.getItem(DB_KEY))); } catch {}
-    });
   }
+  window.addEventListener("storage", event => {
+    if (event.key !== DB_KEY || !event.newValue) return;
+    try { applyRemoteData(JSON.parse(event.newValue), "storage"); } catch {}
+  });
 }
 
 function initializePlayerRegistrationReview() {
@@ -4181,38 +4887,75 @@ function initializePlayerRegistrationReview() {
   const messageEl = document.getElementById("registration-message");
   const refreshButton = document.getElementById("refresh-registrations");
   const approveAllButton = document.getElementById("approve-all-registrations");
-  const registrationToggle = document.getElementById("registration-open-toggle");
-  const registrationStatusBadge = document.getElementById("registration-status-badge");
-  const registrationSettingsMessage = document.getElementById("registration-settings-message");
+  const recoverApprovedButton = document.getElementById("recover-approved-players");
+  const recoveryResults = document.getElementById("approved-player-recovery-results");
+  const recoveryNamesList = document.getElementById("approved-player-recovery-names");
+  const recoveryWarning = document.getElementById("approved-player-recovery-warning");
   const linkInput = document.getElementById("registration-share-link");
   const copyButton = document.getElementById("copy-registration-link");
+  const skeletonEl = document.getElementById("registrations-loading-skeleton");
+  const loadErrorEl = document.getElementById("registrations-load-error");
+  const retryButton = document.getElementById("retry-registrations");
+  const registrationToggle = document.getElementById("registration-open-toggle");
+  const registrationBadge = document.getElementById("registration-status-badge");
+  const openForEl = document.getElementById("registration-open-for");
+  const tournamentSelect = document.getElementById("registration-tournament-select");
+  const tournamentPicker = document.getElementById("registration-tournament-picker");
+  const noTournamentsEl = document.getElementById("registration-no-tournaments");
+  const toggleMessageEl = document.getElementById("registration-toggle-message");
   const roles = ["Batsman", "Bowler", "Wicket-Keeper", "All-Rounder"];
   const roleAliases = { "Wicket Keeper": "Wicket-Keeper", "All Rounder": "All-Rounder" };
   const addedPlayers = new Map();
   let registrations = [];
   let reviewBusy = false;
-  let registrationSettingsBusy = false;
-  let registrationIsOpen = null;
+  let registrationToggleBusy = false;
+  let requestGeneration = 0;
 
   section.classList.remove("hidden");
   linkInput.value = new URL("register.html", window.location.href).href;
 
+  const readCachedRegistrations = () => {
+    if (Array.isArray(registrationRowsMemoryCache)) {
+      return registrationRowsMemoryCache.filter(row => row && typeof row === "object" && row.id != null);
+    }
+    try {
+      const cached = JSON.parse(sessionStorage.getItem(REGISTRATION_CACHE_KEY) || "null");
+      if (Array.isArray(cached)) {
+        registrationRowsMemoryCache = cached.filter(row => row && typeof row === "object" && row.id != null);
+        return registrationRowsMemoryCache;
+      }
+    } catch {}
+    return null;
+  };
+  const cacheRegistrations = rows => {
+    registrationRowsMemoryCache = rows;
+    try { sessionStorage.setItem(REGISTRATION_CACHE_KEY, JSON.stringify(rows)); } catch {}
+  };
+  const cachedRegistrations = readCachedRegistrations();
+  if (cachedRegistrations) registrations = cachedRegistrations;
+
   const canonicalRole = role => roleAliases[role] || (roles.includes(role) ? role : "");
+  const recoveryRole = role => {
+    const key = String(role || "").trim().toLowerCase().replace(/[\s_-]+/g, "");
+    return ({
+      batsman: "Batsman",
+      bowler: "Bowler",
+      wicketkeeper: "Wicket-Keeper",
+      allrounder: "All-Rounder",
+      coach: "Coach",
+    })[key] || "";
+  };
   const safePhoto = photo => typeof photo === "string" &&
     /^data:image\/(?:jpeg|png|webp|gif);base64,/i.test(photo) ? photo : "";
   const setMessage = (text, kind = "") => {
     messageEl.textContent = text;
     messageEl.className = `registration-message${kind ? ` is-${kind}` : ""}`;
   };
-  const setRegistrationSettingsMessage = (text, kind = "") => {
-    registrationSettingsMessage.textContent = text;
-    registrationSettingsMessage.className =
-      `registration-settings-message${text ? ` is-${kind || "info"}` : " hidden"}`;
-  };
   const updateControls = () => {
     refreshButton.disabled = reviewBusy;
     approveAllButton.disabled = reviewBusy || registrations.length === 0;
-    registrationToggle.disabled = reviewBusy || registrationSettingsBusy || registrationIsOpen === null;
+    if (recoverApprovedButton) recoverApprovedButton.disabled = reviewBusy;
+    retryButton.disabled = reviewBusy;
     listEl.querySelectorAll("button").forEach(button => {
       const card = button.closest("[data-registration-id]");
       const id = card && card.dataset.registrationId;
@@ -4221,54 +4964,92 @@ function initializePlayerRegistrationReview() {
         (addedPlayers.has(id) && (action === "edit" || action === "reject"));
     });
   };
+  const setLoadError = visible => {
+    loadErrorEl.classList.toggle("hidden", !visible);
+  };
+  const setSkeleton = visible => {
+    skeletonEl.classList.toggle("hidden", !visible);
+  };
+  const setToggleMessage = (text, kind = "") => {
+    toggleMessageEl.textContent = text;
+    toggleMessageEl.className = `registration-toggle-message${kind ? ` is-${kind}` : ""}`;
+  };
 
   function renderRegistrationSettings() {
-    const isOpen = registrationIsOpen === true;
-    registrationToggle.checked = isOpen;
-    registrationToggle.setAttribute("aria-checked", String(isOpen));
-    if (registrationIsOpen === null) {
-      registrationStatusBadge.textContent = "Unavailable";
-      registrationStatusBadge.className = "registration-status-badge is-unknown";
-      return;
-    }
-    registrationStatusBadge.textContent = isOpen ? "Open" : "Closed";
-    registrationStatusBadge.className = `registration-status-badge ${isOpen ? "is-open" : "is-closed"}`;
+    const tournaments = Array.isArray(db.tournaments) ? db.tournaments : [];
+    const selection = tournamentSelect.value || getLastOpenTournamentId();
+    tournamentSelect.replaceChildren();
+    tournaments.forEach(tournament => {
+      const option = document.createElement("option");
+      option.value = String(tournament.id);
+      option.textContent = `${tournament.name || "Unnamed tournament"} (${tournament.slug || "no-link"})`;
+      tournamentSelect.appendChild(option);
+    });
+    const selectedId = tournaments.some(tournament => String(tournament.id) === selection)
+      ? selection : tournaments.some(tournament => tournament.active === true)
+        ? String(tournaments.find(tournament => tournament.active === true).id)
+        : tournaments[0] ? String(tournaments[0].id) : "";
+    if (selectedId) tournamentSelect.value = selectedId;
+    const selected = tournaments.find(tournament => String(tournament.id) === selectedId) || null;
+    registrationToggle.checked = Boolean(selected && selected.active === true);
+    registrationToggle.disabled = registrationToggleBusy || tournamentRegistrationStateLoading ||
+      tournaments.length === 0;
+    registrationBadge.textContent = selected && selected.active ? "Open" : "Closed";
+    registrationBadge.className = `registration-state-badge ${selected && selected.active ? "is-open" : "is-closed"}`;
+    openForEl.textContent = selected ? `Registration for: ${selected.name || "Unnamed tournament"}` : "";
+    openForEl.classList.toggle("hidden", !selected);
+    tournamentPicker.classList.toggle("hidden", tournaments.length === 0);
+    noTournamentsEl.classList.toggle("hidden", tournaments.length > 0);
   }
 
-  async function refreshRegistrationSettings(showError = true) {
-    if (!sbClient) {
-      registrationIsOpen = null;
+  tournamentSelect.addEventListener("change", () => {
+    rememberOpenTournament(tournamentSelect.value);
+    setToggleMessage("");
+    renderRegistrationSettings();
+  });
+
+  registrationToggle.addEventListener("change", async () => {
+    if (registrationToggleBusy) return;
+    const shouldOpen = registrationToggle.checked;
+    const tournaments = Array.isArray(db.tournaments) ? db.tournaments : [];
+    if (!tournaments.length) {
+      registrationToggle.checked = false;
+      setToggleMessage("Add a tournament before opening registration.", "error");
       renderRegistrationSettings();
-      if (showError) {
-        setRegistrationSettingsMessage("Supabase is unavailable; registration status could not be loaded.", "error");
-      }
-      updateControls();
-      return false;
+      return;
     }
+
+    const selected = tournaments.find(tournament => String(tournament.id) === tournamentSelect.value) || null;
+    if (!selected) {
+      renderRegistrationSettings();
+      return;
+    }
+    if (selected.active === shouldOpen) {
+      renderRegistrationSettings();
+      return;
+    }
+    if (!shouldOpen && !window.confirm(`Close registration for "${selected.name || "this tournament"}"?`)) {
+      registrationToggle.checked = true;
+      return;
+    }
+
+    registrationToggleBusy = true;
+    setToggleMessage("");
+    renderRegistrationSettings();
     try {
-      const { data, error } = await sbClient.from("registration_settings")
-        .select("is_open")
-        .eq("id", 1)
-        .maybeSingle();
-      if (error) throw error;
-      if (!data || typeof data.is_open !== "boolean") {
-        throw new Error("The registration setting is missing or invalid.");
-      }
-      registrationIsOpen = data.is_open;
-      renderRegistrationSettings();
-      setRegistrationSettingsMessage("");
-      return true;
+      await setTournamentRegistration(selected.id, shouldOpen);
+      const current = db.tournaments.find(tournament => String(tournament.id) === String(selected.id));
+      setToggleMessage(current && current.active
+        ? "Registration opened." : "Registration closed.", "success");
     } catch (error) {
-      registrationIsOpen = null;
-      renderRegistrationSettings();
-      if (showError) {
-        setRegistrationSettingsMessage(`Could not load registration status: ${error.message || "Please retry."}`, "error");
-      }
-      return false;
+      setToggleMessage(`Could not update registration: ${error.message || "Please retry."}`, "error");
     } finally {
-      updateControls();
+      registrationToggleBusy = false;
+      renderRegistrationSettings();
     }
-  }
+  });
+
+  window.__renderRegistrationSettings = renderRegistrationSettings;
 
   function renderRegistrationCard(registration) {
     const id = String(registration.id ?? "");
@@ -4323,32 +5104,154 @@ function initializePlayerRegistrationReview() {
     updateControls();
   }
 
-  async function refreshRegistrations() {
-    if (!sbClient) {
-      setMessage("Supabase is unavailable. Check the connection and retry.", "error");
-      return false;
-    }
-    setMessage("Loading pending registrations…");
-    try {
-      const { data, error } = await sbClient.from("player_registrations")
-        .select("id,name,role,photo,status,created_at")
-        .eq("status", "pending")
-        .order("created_at", { ascending: true });
-      if (error) throw error;
-      registrations = Array.isArray(data) ? data.filter(row => row && row.id != null) : [];
+  function applyRegistrationRows(rows) {
+    const nextRows = Array.isArray(rows) ? rows.filter(row => row && row.id != null) : [];
+    const changed = JSON.stringify(registrations) !== JSON.stringify(nextRows);
+    cacheRegistrations(nextRows);
+    if (changed) {
+      registrations = nextRows;
       const pendingIds = new Set(registrations.map(row => String(row.id)));
       for (const id of addedPlayers.keys()) {
         if (!pendingIds.has(id)) addedPlayers.delete(id);
       }
       renderRegistrations();
-      setMessage("");
-      return true;
-    } catch (error) {
-      setMessage(`Could not load registrations: ${error.message || "Please retry."}`, "error");
-      return false;
-    } finally {
-      updateControls();
     }
+    setSkeleton(false);
+    setLoadError(false);
+    setMessage("");
+    updateControls();
+  }
+
+  async function refreshRegistrations() {
+    const generation = ++requestGeneration;
+    const hasCachedResult = Array.isArray(registrationRowsMemoryCache);
+    if (!hasCachedResult) setSkeleton(true);
+    setLoadError(false);
+
+    const request = (async () => {
+      const client = await getSupabaseClient();
+      if (!client) throw new Error("Supabase is unavailable. Check the connection and retry.");
+      const { data, error } = await client.from("player_registrations")
+        .select("id,name,role,status,created_at,tournament_id,photo")
+        .eq("status", "pending")
+        .order("created_at", { ascending: true })
+        .limit(20);
+      if (error) throw error;
+      return Array.isArray(data) ? data : [];
+    })().then(rows => ({ rows }), error => ({ error }));
+
+    let timeoutId;
+    const timeout = new Promise(resolve => {
+      timeoutId = window.setTimeout(() => resolve({ timedOut: true }), 3000);
+    });
+    const result = await Promise.race([request, timeout]);
+    if (!result.timedOut) window.clearTimeout(timeoutId);
+    if (generation !== requestGeneration) return false;
+    if (result.timedOut) {
+      setSkeleton(false);
+      setLoadError(true);
+      renderRegistrations();
+      request.then(outcome => {
+        if (generation !== requestGeneration) return;
+        if (outcome.error) {
+          setLoadError(true);
+          updateControls();
+          return;
+        }
+        applyRegistrationRows(outcome.rows);
+      });
+      return false;
+    }
+    if (result.error) {
+      setSkeleton(false);
+      setLoadError(true);
+      renderRegistrations();
+      return false;
+    }
+    applyRegistrationRows(result.rows);
+    return true;
+  }
+
+  async function fetchApprovedRegistrations() {
+    const client = sbClient || await getSupabaseClient();
+    if (!client) throw new Error("Supabase is unavailable. Check the connection and retry.");
+
+    const pageSize = 1000;
+    const rows = [];
+    let offset = 0;
+    let totalCount = null;
+    while (totalCount === null || offset < totalCount) {
+      const { data, error, count } = await client.from("player_registrations")
+        .select("id,name,role,photo", { count: "exact" })
+        .eq("status", "approved")
+        .order("id", { ascending: true })
+        .range(offset, offset + pageSize - 1);
+      if (error) throw error;
+      const page = Array.isArray(data) ? data : [];
+      if (Number.isFinite(count)) totalCount = count;
+      if (!page.length) break;
+      rows.push(...page);
+      offset += page.length;
+    }
+    return rows;
+  }
+
+  async function recoverApprovedPlayers() {
+    const rows = await fetchApprovedRegistrations();
+    if (!Array.isArray(db.players)) db.players = [];
+    if (!Array.isArray(db.teams)) db.teams = [];
+    else db.teams = db.teams.filter(team => team && typeof team === "object");
+    if (!db.auction || typeof db.auction !== "object") db.auction = {};
+    if (!Array.isArray(db.auction.soldPlayers)) db.auction.soldPlayers = [];
+    if (!Array.isArray(db.auction.unsoldPlayers)) db.auction.unsoldPlayers = [];
+
+    const existingNames = new Set(db.players
+      .filter(player => player && typeof player === "object")
+      .map(player => String(player.name || "").trim().toLowerCase())
+      .filter(Boolean));
+    const restoredNames = [];
+    let skippedExisting = 0;
+    let skippedInvalid = 0;
+
+    rows.forEach(row => {
+      if (!row || typeof row !== "object") {
+        skippedInvalid++;
+        return;
+      }
+      const name = String(row.name || "").trim();
+      const nameKey = name.toLowerCase();
+      if (!name) {
+        skippedInvalid++;
+        return;
+      }
+      if (existingNames.has(nameKey)) {
+        skippedExisting++;
+        return;
+      }
+
+      const role = recoveryRole(row.role);
+      if (!role) {
+        skippedInvalid++;
+        return;
+      }
+      createPlayerRecord({
+        name,
+        role,
+        photo: safePhoto(row.photo),
+        basePrice: 0,
+        team: "",
+        iconFor: "",
+        captainFor: "",
+      });
+      existingNames.add(nameKey);
+      restoredNames.push(name);
+    });
+
+    if (restoredNames.length) {
+      saveDB(db);
+      renderList("players", playerItem);
+    }
+    return { restoredNames, skippedExisting, skippedInvalid };
   }
 
   async function approveRegistration(registration) {
@@ -4410,6 +5313,11 @@ function initializePlayerRegistrationReview() {
     if (error) throw error;
     if (editMessage) editMessage.textContent = "";
   }
+
+  renderRegistrationSettings();
+  if (cachedRegistrations) renderRegistrations();
+  else setSkeleton(true);
+  updateControls();
 
   listEl.addEventListener("click", async event => {
     const button = event.target.closest("[data-registration-action]");
@@ -4506,6 +5414,15 @@ function initializePlayerRegistrationReview() {
     updateControls();
   });
 
+  retryButton.addEventListener("click", async () => {
+    if (reviewBusy) return;
+    reviewBusy = true;
+    updateControls();
+    await refreshRegistrations();
+    reviewBusy = false;
+    updateControls();
+  });
+
   approveAllButton.addEventListener("click", async () => {
     if (reviewBusy || !registrations.length) return;
     reviewBusy = true;
@@ -4527,39 +5444,43 @@ function initializePlayerRegistrationReview() {
     }
   });
 
-  registrationToggle.addEventListener("change", async () => {
-    if (registrationIsOpen === null || registrationSettingsBusy || reviewBusy) {
-      renderRegistrationSettings();
-      return;
-    }
-    const nextState = registrationToggle.checked;
-    if (nextState === registrationIsOpen) return;
-    if (!nextState && !window.confirm("Close player registration? New players will not be able to submit the form.")) {
-      registrationToggle.checked = registrationIsOpen;
-      return;
-    }
-
-    registrationSettingsBusy = true;
+  recoverApprovedButton?.addEventListener("click", async () => {
+    if (reviewBusy) return;
+    reviewBusy = true;
     updateControls();
-    setRegistrationSettingsMessage("Updating registration status…");
+    setMessage("");
+    recoveryResults.classList.add("hidden");
+    recoveryNamesList.replaceChildren();
+    recoveryWarning.classList.add("hidden");
     try {
-      const { data, error } = await sbClient.from("registration_settings")
-        .update({ is_open: nextState, updated_at: new Date().toISOString() })
-        .eq("id", 1)
-        .select("is_open")
-        .maybeSingle();
-      if (error) throw error;
-      if (!data || data.is_open !== nextState) {
-        throw new Error("The registration status was not updated.");
+      const { restoredNames, skippedExisting, skippedInvalid } = await recoverApprovedPlayers();
+      if (restoredNames.length) {
+        const nameItems = document.createDocumentFragment();
+        restoredNames.forEach(name => {
+          const item = document.createElement("li");
+          item.textContent = name;
+          nameItems.appendChild(item);
+        });
+        recoveryNamesList.replaceChildren(nameItems);
+      } else {
+        const item = document.createElement("li");
+        item.textContent = "None";
+        recoveryNamesList.appendChild(item);
       }
-      registrationIsOpen = nextState;
-      renderRegistrationSettings();
-      setRegistrationSettingsMessage(`Registration is ${nextState ? "open" : "closed"}.`, "success");
+      recoveryResults.classList.remove("hidden");
+      if (skippedInvalid) {
+        recoveryWarning.textContent =
+          `Skipped ${skippedInvalid} approved record${skippedInvalid === 1 ? "" : "s"} with a missing name or unsupported role.`;
+        recoveryWarning.classList.remove("hidden");
+      }
+      setMessage(
+        `Restored ${restoredNames.length} players, skipped ${skippedExisting} that already exist`,
+        skippedInvalid ? "error" : "success"
+      );
     } catch (error) {
-      await refreshRegistrationSettings(false);
-      setRegistrationSettingsMessage(`Could not update registration status: ${error.message || "Please retry."}`, "error");
+      setMessage(`Could not recover approved players: ${error.message || "Please retry."}`, "error");
     } finally {
-      registrationSettingsBusy = false;
+      reviewBusy = false;
       updateControls();
     }
   });
@@ -4578,8 +5499,7 @@ function initializePlayerRegistrationReview() {
     }
   });
 
-  refreshRegistrationSettings();
-  refreshRegistrations();
+  return refreshRegistrations();
 }
 
 /* ---------- Init ---------- */
@@ -4596,7 +5516,7 @@ function bindStaticUI() {
   document.querySelectorAll('a[href="my-tournament.html"], a[href="my-auction.html"], a[href="my-team.html"], a[href="notes.html"]')
     .forEach(a => { if (session.role !== "owner") a.style.display = "none"; });
 
-  bindDetailSection("tournament", "tournament", ["name", "ground", "datetime"]);
+  bindTournamentsPage();
   bindDetailSection("auction", "auction", ["name", "datetime", "tournament"]);
   bindDetailSection("my-tournament", "myTournament", ["team", "captain", "budget"]);
   bindDetailSection("my-auction", "myAuction", ["team", "purse", "status"]);
@@ -4617,6 +5537,7 @@ function paintUI() {
   fillSelect(q('#players-form select[name="team"]'),     db.teams.map(t => t.name));
   refreshPlayerRoleSelects(null);
 
+  renderTournamentCards();
   window.__renderMatches?.();
   window.__renderMatch?.();
   window.__renderStandings?.();
@@ -4683,7 +5604,6 @@ if (myTeamHeader) {
   }
 }
 
-renderDetails("tournament", "tournament", db.tournament);
 renderDetails("auction", "auction", db.auction);
 const liveNameEl = document.getElementById("live-auction-name");
 if (liveNameEl) liveNameEl.textContent = db.auction.name || "Live Auction";
@@ -4707,14 +5627,37 @@ document.getElementById("year")?.replaceChildren(new Date().getFullYear());
 }
 
 async function boot() {
+  const localTournamentNormalization = normalizeTournaments();
+  if (localTournamentNormalization.changed) saveDB(db);
+
   // 1) Paint instantly from localStorage — no network round-trip needed.
   bindStaticUI();
   paintUI();
 
-  // 2) Then sync the shared (Supabase) snapshot and repaint with fresh data.
-  await initRemoteDB();
+  // 2) Load registrations alongside the shared snapshot using the shared client.
+  const registrationsPromise = initializePlayerRegistrationReview();
+  await Promise.all([initRemoteDB(), registrationsPromise]);
+  tournamentRegistrationStateLoading = false;
+  const remoteTournamentNormalization = normalizeTournaments();
+  if (remoteTournamentNormalization.changed) saveDB(db);
+  const shouldSyncPublicTournaments = session.role === "admin" &&
+    (document.getElementById("tournaments-list") ||
+      localTournamentNormalization.migrated || remoteTournamentNormalization.migrated);
+  if (shouldSyncPublicTournaments) {
+    try {
+      await syncPublicTournaments(db.tournaments);
+    } catch (error) {
+      console.error("Could not sync tournaments for public registration.", error);
+      const tournamentMessage = document.getElementById("tournament-message");
+      if (tournamentMessage) {
+        tournamentMessage.textContent = `Tournament data was saved locally, but public registration sync failed: ${error.message || "Please retry."}`;
+        tournamentMessage.className = "tournament-message is-error";
+      }
+    }
+  }
   normalizePlayerTeams();
-  initializePlayerRegistrationReview();
+  window.__renderRegistrationSettings?.();
+  window.__renderTournamentCards?.();
   initializeCelebrationSync();
   startLiveSync();
   initViewerStage();

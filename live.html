@@ -10,10 +10,11 @@
   <link rel="preconnect" href="https://oaznjrsrkrxnsvqdrsxb.supabase.co" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <noscript><link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" /></noscript>
-  <link rel="stylesheet" href="styles.css?v=19" />
+  <link rel="stylesheet" href="styles.css?v=20" />
   <script>try{var __s=JSON.parse(localStorage.getItem("kclwind_session")||"null");if(!__s||__s.role!=="owner")document.documentElement.classList.add("no-owner-links")}catch(e){document.documentElement.classList.add("no-owner-links")}</script>
 </head>
 <body class="live-auction-page">
+  <div id="live-auction-toast" class="live-auction-toast hidden" role="status" aria-live="polite" aria-atomic="true"></div>
   <div id="celebration-layer" class="celebration-layer" role="region" aria-label="Match celebration" aria-hidden="true"></div>
   <header class="site-header">
     <div class="container header-inner">
@@ -143,7 +144,6 @@
           </aside>
         </div>
       </div>
-      <div id="ao-message" class="ao-message hidden"></div>
       <button id="ao-rejoin" class="rejoin-btn hidden">● Watch Live</button>
     </div>
   </main>
@@ -162,6 +162,6 @@
     </div>
   </footer>
 
-  <script src="app.js?v=17"></script>
+  <script src="app.js?v=18"></script>
 </body>
 </html>

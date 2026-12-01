@@ -233,6 +233,17 @@ let liveAuctionStatusFetch = null;
 let liveAuctionKeepaliveTimer = null;
 let liveAuctionSyncWarning = null;
 let liveAuctionSyncWarningOptions = null;
+let liveAuctionEvents = [];
+
+function liveAuctionEventKey(event) {
+  return [
+    String(event?.type || ""),
+    Number(event?.ts) || 0,
+    String(event?.player || ""),
+    String(event?.team || ""),
+    event?.price == null ? "" : String(event.price),
+  ].join("|");
+}
 const liveAuctionStatusListeners = new Set();
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c =>
@@ -275,6 +286,7 @@ function acceptAuctionLiveStatus(state, readable, connected = readable) {
       liveAuctionRowReadable = true;
       liveAuctionStatusRevision = revision;
       liveAuctionStatusTimestamp = Math.max(liveAuctionStatusTimestamp, timestamp);
+      if (Array.isArray(state.events)) liveAuctionEvents = state.events.slice(-5);
     }
   } else {
     liveAuctionConnectionAvailable = false;
@@ -427,6 +439,26 @@ function publishLiveAuctionState({ resetRevision = false, ended = false } = {}) 
           ? "Nil" : inr(player.soldPrice || 0),
       }))
     : [];
+  const events = resetRevision ? [] : [...liveAuctionEvents];
+  const publishEventType = ended && !db.auction.live
+    ? "ended"
+    : ["sold", "unsold", "skip"].includes(String(auctionEvent.type))
+      ? String(auctionEvent.type) : null;
+  if (publishEventType) {
+    const event = {
+      type: publishEventType,
+      player: String(auctionEvent.player || (publishEventType === "ended" ? currentPlayer?.name : "") || ""),
+      team: auctionEvent.team || null,
+      price: auctionEvent.price == null || !Number.isFinite(Number(auctionEvent.price))
+        ? null : Number(auctionEvent.price),
+      ts: Number(auctionEvent.ts) || Date.now(),
+    };
+    const eventKey = liveAuctionEventKey(event);
+    if (!events.some(existing => liveAuctionEventKey(existing) === eventKey)) {
+      events.push({ id: uid(), ...event });
+    }
+  }
+  liveAuctionEvents = events.slice(-5);
   const state = {
     live: !!db.auction.live,
     stagePlayerId: db.auction.stagePlayerId ?? null,
@@ -452,6 +484,7 @@ function publishLiveAuctionState({ resetRevision = false, ended = false } = {}) 
         ? null : Number(auctionEvent.price),
       ts: Number(auctionEvent.ts) || Date.now(),
     },
+    events: liveAuctionEvents,
     teams: (db.teams || []).map(team => ({ id: team.id, name: team.name || "" })),
     teamId: selectedTeam ? selectedTeam.id ?? null : null,
     squad,
@@ -2805,6 +2838,7 @@ if (overlay) {
   aoCloseBtn?.addEventListener("click", () => {
     // Also end the auction entirely
     db.auction.live = false;
+    db.auction.lastEvent = { type: "ended", ts: Date.now() };
     saveDB(db);
     closeAuctionStage();
     publishLiveAuctionState({ ended: true });
@@ -2814,10 +2848,9 @@ if (overlay) {
 
 /* ---------- Viewer mirror stage (live.html — read-only) ---------- */
 function initViewerStage() {
-  // Only runs on live.html — #ao-exit exists solely in the viewer overlay.
-  // (#ao-message also exists on auction.html for admin toasts, so it can't be the guard.)
+  // The viewer-only Exit button identifies the read-only mirror page.
   if (!document.getElementById("ao-exit")) return;
-  const msgEl = document.getElementById("ao-message");
+  const msgEl = document.getElementById("live-auction-toast");
   const vOverlay = document.getElementById("auction-overlay");
   const vPhoto = document.getElementById("ao-photo");
   const vPhotoPlaceholder = document.getElementById("ao-photo-placeholder");
@@ -2836,7 +2869,11 @@ function initViewerStage() {
   const vEnded = document.getElementById("auction-ended-screen");
   const vEndedCount = document.getElementById("auction-ended-count");
   const viewerOpenedAt = Date.now();
-  let lastPlayerId = null, lastEventTs = 0, msgTimer = null, firstState = true;
+  let lastPlayerId = null, lastEventTs = 0, firstState = true, firstEventsState = true;
+  const shownEventIds = new Set();
+  const shownEventKeys = new Set();
+  const toastQueue = [];
+  let toastActive = false;
   let currentLiveState = null;
   let currentLiveMetadata = {
     connected: liveAuctionConnectionAvailable,
@@ -2879,10 +2916,72 @@ function initViewerStage() {
 
   function showMsg(text, type) {
     if (!msgEl) return;
-    msgEl.textContent = text;
-    msgEl.className = "ao-message show " + type;
-    clearTimeout(msgTimer);
-    msgTimer = setTimeout(() => msgEl.classList.remove("show"), 2600);
+    enqueueToast({ text, type, duration: 2600 });
+  }
+
+  function displayNextToast() {
+    if (!msgEl || !toastQueue.length) {
+      toastActive = false;
+      return;
+    }
+    toastActive = true;
+    const toast = toastQueue.shift();
+    if (toast.confetti) showConfetti();
+    msgEl.textContent = toast.text;
+    msgEl.className = `live-auction-toast ${toast.type || "info"}`;
+    requestAnimationFrame(() => msgEl.classList.add("is-visible"));
+    setTimeout(() => {
+      msgEl.classList.remove("is-visible");
+      setTimeout(() => {
+        msgEl.classList.add("hidden");
+        displayNextToast();
+      }, 180);
+    }, toast.duration);
+  }
+
+  function enqueueToast(toast) {
+    toastQueue.push(toast);
+    if (!toastActive) displayNextToast();
+  }
+
+  function processLiveAuctionEvents(state) {
+    if (!state || typeof state !== "object") return;
+    const hasEventList = Array.isArray(state.events);
+    const sourceEvents = hasEventList ? state.events : [state.lastEvent].filter(Boolean);
+    const events = sourceEvents.slice().sort((a, b) =>
+      (Number(a?.ts) || 0) - (Number(b?.ts) || 0));
+    const isInitialState = firstEventsState;
+    firstEventsState = false;
+    for (const event of events) {
+      if (!event || typeof event !== "object") continue;
+      const id = String(event.id || `legacy-${liveAuctionEventKey(event)}`);
+      const eventKey = liveAuctionEventKey(event);
+      if (shownEventIds.has(id) || shownEventKeys.has(eventKey)) continue;
+      shownEventIds.add(id);
+      shownEventKeys.add(eventKey);
+      if (isInitialState && (Number(event.ts) || 0) < viewerOpenedAt - 20000) continue;
+
+      const type = String(event.type || "");
+      const player = String(event.player || "Player");
+      if (type === "sold") {
+        const parts = [`SOLD to ${event.team || "team"}`, player];
+        if (event.price != null && event.price !== "" && Number.isFinite(Number(event.price))) {
+          parts.push(inr(Number(event.price)));
+        }
+        enqueueToast({
+          text: parts.join(" · "),
+          type: "sold",
+          duration: 4000,
+          confetti: true,
+        });
+      } else if (type === "unsold") {
+        enqueueToast({ text: `${player} is UNSOLD`, type: "unsold", duration: 3000 });
+      } else if (type === "skip") {
+        enqueueToast({ text: `${player} skipped`, type: "skip", duration: 3000 });
+      } else if (type === "ended") {
+        enqueueToast({ text: "Auction has ended", type: "ended", duration: 3000 });
+      }
+    }
   }
 
   function clearPlayer() {
@@ -3104,11 +3203,8 @@ function initViewerStage() {
     const event = state.lastEvent || {};
     if (!event.ts || event.ts <= lastEventTs) return;
     lastEventTs = event.ts;
-    if (event.type === "sold") {
-      showMsg(`SOLD → ${event.team || "team"} @ ₹${(event.price || 0).toLocaleString("en-IN")} (${event.player || ""})`, "sold");
-      showConfetti();
-    } else if (event.type === "unsold") {
-      showMsg(`${event.player || "Player"} — UNSOLD`, "unsold");
+    if (["sold", "unsold", "skip", "ended"].includes(event.type)) {
+      return;
     } else if (event.type === "unsold-soon") {
       showMsg("Unsold players appearing…", "unsold");
     } else if (event.type === "reauction") {
@@ -3170,6 +3266,7 @@ function initViewerStage() {
 
   function acceptLiveState(state, metadata = currentLiveMetadata) {
     currentLiveMetadata = metadata || currentLiveMetadata;
+    processLiveAuctionEvents(state);
     const wasOnEndedScreen = !!vEnded && !vEnded.classList.contains("hidden");
     if (state?.live === true && wasOnEndedScreen) {
       viewerJoined = true;
@@ -3254,6 +3351,7 @@ resetAuctionBtn?.addEventListener("click", () => {
 });
 endAuctionBtn?.addEventListener("click", () => {
   db.auction.live = false;
+  db.auction.lastEvent = { type: "ended", ts: Date.now() };
   saveDB(db);
   publishLiveAuctionState({ ended: true });
   closeAuctionStage();

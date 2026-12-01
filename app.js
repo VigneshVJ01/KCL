@@ -23,6 +23,7 @@ const SUPABASE_CONFIG = {
 let sbClient = null;
 let supabaseClientPromise = null;
 let remoteSnapshot = null;
+let appStateSnapshotLoading = true;
 let registrationRowsMemoryCache = null;
 let tournamentRegistrationStateLoading = true;
 const REGISTRATION_CACHE_KEY = "kclwind_registration_cache_v1";
@@ -770,7 +771,7 @@ async function reconcileTournamentRegistrationState(client) {
 
 function getTeamSquad(teamName, data = db) {
   return (data && Array.isArray(data.players) ? data.players : [])
-    .filter(player => player.soldTo === teamName);
+    .filter(player => player && player.soldTo === teamName);
 }
 
 function assignPlayerToTeam(playerId, teamName) {
@@ -1811,6 +1812,40 @@ function renderList(key, renderItem, filter) {
   applyPermissions();
 }
 
+const expandedTeamIds = new Set();
+
+function toggleTeamSquad(target, list) {
+  if (target.closest("button, a, select, input")) return;
+  const header = target.closest(".team-squad-toggle");
+  if (!header || !list.contains(header)) return;
+  const card = header.closest(".item.has-squad");
+  const squad = card?.querySelector(".team-squad");
+  if (!card || !squad) return;
+
+  const teamId = String(card.dataset.teamId || "");
+  const isOpen = !card.classList.contains("expanded");
+  if (isOpen) expandedTeamIds.add(teamId);
+  else expandedTeamIds.delete(teamId);
+  card.classList.toggle("expanded", isOpen);
+  squad.classList.toggle("hidden", !isOpen);
+  header.setAttribute("aria-expanded", String(isOpen));
+  const hint = header.querySelector(".squad-hint");
+  if (hint) hint.textContent = isOpen ? "▲ squad" : "▼ squad";
+}
+
+function bindTeamSquadInteractions() {
+  const list = document.getElementById("teams-list");
+  if (!list || list.dataset.squadToggleBound === "true") return;
+  list.dataset.squadToggleBound = "true";
+  list.addEventListener("click", event => toggleTeamSquad(event.target, list));
+  list.addEventListener("keydown", event => {
+    if (event.key !== "Enter" && event.key !== " " && event.key !== "Spacebar") return;
+    if (!event.target.closest(".team-squad-toggle")) return;
+    event.preventDefault();
+    toggleTeamSquad(event.target, list);
+  });
+}
+
 /* ---------- Photo helper: resize & compress to JPEG data URL ---------- */
 function fileToDataURL(file, maxSize = 800, quality = 0.8) {
   return new Promise((resolve, reject) => {
@@ -2057,19 +2092,6 @@ function bindListSection(key, fields, renderItem, filter) {
 
   // Edit/delete via event delegation
   listEl.addEventListener("click", e => {
-    const control = e.target.closest("button, a, select, input");
-    if (!control && key === "teams") {
-      const card = e.target.closest(".item.has-squad");
-      const squad = card && card.querySelector(".team-squad");
-      if (card && squad && listEl.contains(card)) {
-        const isOpen = squad.classList.contains("hidden");
-        squad.classList.toggle("hidden", !isOpen);
-        card.classList.toggle("expanded", isOpen);
-        const hint = card.querySelector(".squad-hint");
-        if (hint) hint.textContent = isOpen ? "▲ squad" : "▼ squad";
-        return;
-      }
-    }
     const btn = e.target.closest("[data-action]");
     if (!btn) return;
     const id = btn.dataset.id;
@@ -2118,10 +2140,14 @@ function bindListSection(key, fields, renderItem, filter) {
 
 /* ---------- Renderers ---------- */
 
-function teamItem(t) {
+function teamItem(team) {
+  const t = team && typeof team === "object" ? team : {};
+  const teamName = String(t.name || "");
+  const teamId = String(t.id ?? "");
+  const isExpanded = expandedTeamIds.has(teamId);
   const el = document.createElement("div");
-  el.className = "item has-squad";
-  el.setAttribute("data-team-id", t.id);
+  el.className = `item has-squad${isExpanded ? " expanded" : ""}`;
+  el.setAttribute("data-team-id", teamId);
 
   const subs = [];
   if (t.owner) subs.push(`Owner / Captain: ${esc(t.owner)}`);
@@ -2133,22 +2159,24 @@ function teamItem(t) {
   if (t.status) subs.push(esc(t.status));
   if (t.iconPlayer) subs.push(`Icon: ${esc(t.iconPlayer)}`);
 
-  const squadPlayers = getTeamSquad(t.name);
-  const squadRank = p => p.captainFor === t.name ? 0 : p.iconFor === t.name ? 1 : 2;
+  const squadPlayers = appStateSnapshotLoading ? [] : getTeamSquad(teamName);
+  const squadRank = p => p.captainFor === teamName ? 0 : p.iconFor === teamName ? 1 : 2;
   squadPlayers.sort((a, b) => {
     const ra = squadRank(a), rb = squadRank(b);
     return ra - rb;
   });
 
-  if (squadPlayers.length) subs.push(`Squad: ${squadPlayers.length}`);
+  if (!appStateSnapshotLoading && squadPlayers.length) subs.push(`Squad: ${squadPlayers.length}`);
 
-  const squadHtml = squadPlayers.length
+  const squadHtml = appStateSnapshotLoading
+    ? `<div class="squad-empty" role="status">Loading squad...</div>`
+    : squadPlayers.length
     ? squadPlayers.map((p, index) => {
         const tags = [
-          p.captainFor && `<span class="role-tag role-captain" title="Captain: ${esc(p.captainFor)}">C</span>`,
-          p.iconFor && `<span class="role-tag role-icon" title="Icon: ${esc(p.iconFor)}">I</span>`,
+          p.captainFor === teamName && `<span class="role-tag role-captain" title="Captain: ${esc(p.captainFor)}">C</span>`,
+          p.iconFor === teamName && `<span class="role-tag role-icon" title="Icon: ${esc(p.iconFor)}">I</span>`,
         ].filter(Boolean).join("");
-        const priceVal = p.soldPrice || 0;
+        const priceVal = Number(p.soldPrice) || 0;
         return `
         <div class="squad-row">
           <span class="squad-number">${index + 1}.</span>
@@ -2157,21 +2185,26 @@ function teamItem(t) {
             : `<div class="player-thumb player-thumb-empty">🏏</div>`}
           <span class="squad-name">${esc(p.name)}${tags}</span>
           <span class="badge">${esc(p.role || "Player")}</span>
-          <span class="squad-price">₹${Number(priceVal).toLocaleString("en-IN")}</span>
+          <span class="squad-price">₹${priceVal.toLocaleString("en-IN")}</span>
         </div>`;
       }).join("")
     : `<div class="squad-empty">No players in this squad yet.</div>`;
 
   el.innerHTML = `
     <div class="item-main">
-      <div class="item-title">${t.logo ? `<img class="team-logo-sm" src="${t.logo}" alt="${esc(t.name)} logo" />` : ""}<span class="team-name-toggle">${esc(t.name)}</span> <span class="squad-hint">▼ squad</span></div>
+      <div class="item-title team-squad-toggle" role="button" tabindex="0"
+        aria-expanded="${isExpanded}" aria-label="Toggle ${esc(teamName)} squad">
+        ${t.logo ? `<img class="team-logo-sm" src="${esc(t.logo)}" alt="${esc(teamName)} logo" />` : ""}
+        <span class="team-name-toggle">${esc(teamName)}</span>
+        <span class="squad-hint" aria-hidden="true">${isExpanded ? "▲" : "▼"} squad</span>
+      </div>
       ${subs.length ? `<div class="item-sub">${subs.join(" · ")}</div>` : ""}
     </div>
     <div class="item-actions">
       <button class="btn btn-edit" data-action="edit" data-id="${t.id}">Edit</button>
       <button class="btn btn-danger" data-action="delete" data-id="${t.id}">Delete</button>
     </div>
-    <div class="team-squad hidden">${squadHtml}</div>`;
+    <div class="team-squad${isExpanded ? "" : " hidden"}">${squadHtml}</div>`;
   return el;
 }
 
@@ -2319,11 +2352,10 @@ function applyPermissions() {
   // List sections: hide Add buttons and per-item Edit/Delete buttons
   ["teams", "players", "links", "notes"].forEach(key => {
     const addBtn = document.getElementById(`add-${key}`);
-    if (addBtn && !allowed.includes(key)) addBtn.style.display = "none";
-    if (!allowed.includes(key)) {
-      document.querySelectorAll(`#${key}-list .item-actions`)
-        .forEach(el => { el.style.display = "none"; });
-    }
+    const canEdit = allowed.includes(key);
+    if (addBtn) addBtn.style.display = canEdit ? "" : "none";
+    document.querySelectorAll(`#${key}-list [data-action="edit"], #${key}-list [data-action="delete"]`)
+      .forEach(button => { button.style.display = canEdit ? "" : "none"; });
   });
 }
 
@@ -6216,6 +6248,7 @@ function bindStaticUI() {
   initializeCelebrationAudio();
   initializeRequiredRunsTracker();
   initializePlayerPhotoLightbox();
+  bindTeamSquadInteractions();
   // Hide owner-only nav links for non-owners
   document.querySelectorAll('a[href="my-tournament.html"], a[href="my-auction.html"], a[href="my-team.html"], a[href="notes.html"]')
     .forEach(a => { if (session.role !== "owner") a.style.display = "none"; });
@@ -6341,6 +6374,7 @@ async function boot() {
   // 2) Load registrations alongside the shared snapshot using the shared client.
   const registrationsPromise = initializePlayerRegistrationReview();
   await Promise.all([initRemoteDB(), registrationsPromise]);
+  appStateSnapshotLoading = false;
   tournamentRegistrationStateLoading = false;
   const remoteTournamentNormalization = normalizeTournaments();
   if (remoteTournamentNormalization.changed) saveDB(db);

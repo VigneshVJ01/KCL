@@ -1240,7 +1240,13 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
 }
 
 /* ============ CLICKABLE TEAM SQUAD ============ */
-.item.has-squad { flex-wrap: wrap; cursor: pointer; }
+.item.has-squad { flex-wrap: wrap; }
+.item.has-squad .team-squad-toggle {
+  cursor: pointer; touch-action: manipulation;
+}
+.item.has-squad .team-squad-toggle:focus-visible {
+  outline: 2px solid var(--red); outline-offset: 3px; border-radius: 4px;
+}
 .team-name-toggle, .item.has-squad .squad-hint { cursor: pointer; }
 .squad-hint {
   font-size: .68rem; font-weight: 700; color: var(--muted);

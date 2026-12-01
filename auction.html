@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://oaznjrsrkrxnsvqdrsxb.supabase.co" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <noscript><link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" /></noscript>
-  <link rel="stylesheet" href="styles.css?v=9" />
+  <link rel="stylesheet" href="styles.css?v=19" />
   <script>try{var __s=JSON.parse(localStorage.getItem("kclwind_session")||"null");if(!__s||__s.role!=="owner")document.documentElement.classList.add("no-owner-links")}catch(e){document.documentElement.classList.add("no-owner-links")}</script>
 </head>
 <body>
@@ -77,19 +77,26 @@
               </div>
               <h2 id="ao-name" class="stage-name">—</h2>
               <div id="ao-details" class="stage-details"></div>
+              <div id="ao-team-picker" class="team-picker hidden">
+                <div class="team-picker-field">
+                  <label for="ao-team-select">Sold to team:</label>
+                  <select id="ao-team-select"></select>
+                </div>
+                <div class="team-picker-field">
+                  <label for="ao-price">Sold at (₹):</label>
+                  <input id="ao-price" type="number" min="0" class="ao-price-input" />
+                </div>
+                <div class="team-picker-actions">
+                  <div id="ao-price-error" class="price-error hidden"></div>
+                  <button id="ao-confirm-sold" class="btn btn-sold">Confirm Sale</button>
+                  <button id="ao-sold-panel-unsold" class="btn btn-unsold" type="button">UNSOLD</button>
+                </div>
+              </div>
               <div class="stage-actions">
                 <button id="ao-sold" class="btn btn-sold">SOLD ✓</button>
                 <button id="ao-unsold" class="btn btn-unsold">Unsold</button>
                 <button id="ao-undo-sale" class="btn btn-cancel hidden">↩ Undo Last Sale</button>
                 <button id="ao-close" class="btn btn-end">End Auction</button>
-              </div>
-              <div id="ao-team-picker" class="team-picker hidden">
-                <label for="ao-team-select">Sold to team:</label>
-                <select id="ao-team-select"></select>
-                <label for="ao-price">Sold at (₹):</label>
-                <input id="ao-price" type="number" min="0" class="ao-price-input" />
-                <div id="ao-price-error" class="price-error hidden"></div>
-                <button id="ao-confirm-sold" class="btn btn-sold">Confirm Sale</button>
               </div>
               <div id="ao-confetti" class="confetti-layer hidden"></div>
             </div>
@@ -111,6 +118,16 @@
                 <span id="ao-squad-count"></span>
               </div>
             </aside>
+          </div>
+          <div id="ao-unsold-confirm" class="ao-unsold-confirm hidden">
+            <div class="ao-unsold-confirm-card" role="dialog" aria-modal="true"
+              aria-labelledby="ao-unsold-confirm-title">
+              <p id="ao-unsold-confirm-title">Mark <span id="ao-unsold-confirm-player"></span> as unsold?</p>
+              <div class="ao-unsold-confirm-actions">
+                <button id="ao-unsold-confirm-yes" class="btn" type="button">Yes, mark unsold</button>
+                <button id="ao-unsold-confirm-cancel" class="btn" type="button">Cancel</button>
+              </div>
+            </div>
           </div>
         </div>
         <div id="ao-message" class="ao-message hidden"></div>
@@ -135,6 +152,6 @@
     </div>
   </footer>
 
-  <script src="app.js?v=8"></script>
+  <script src="app.js?v=17"></script>
 </body>
 </html>

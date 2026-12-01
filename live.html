@@ -10,10 +10,10 @@
   <link rel="preconnect" href="https://oaznjrsrkrxnsvqdrsxb.supabase.co" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <noscript><link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" /></noscript>
-  <link rel="stylesheet" href="styles.css?v=9" />
+  <link rel="stylesheet" href="styles.css?v=19" />
   <script>try{var __s=JSON.parse(localStorage.getItem("kclwind_session")||"null");if(!__s||__s.role!=="owner")document.documentElement.classList.add("no-owner-links")}catch(e){document.documentElement.classList.add("no-owner-links")}</script>
 </head>
-<body>
+<body class="live-auction-page">
   <div id="celebration-layer" class="celebration-layer" role="region" aria-label="Match celebration" aria-hidden="true"></div>
   <header class="site-header">
     <div class="container header-inner">
@@ -79,6 +79,10 @@
         <div class="detail"><span class="label">Associated Tournament</span><span class="value" data-field="tournament">—</span></div>
       </div>
       <div class="auction-controls">
+        <span id="live-auction-sync-status" class="live-sync-status" role="status" aria-live="polite"
+          style="display:inline-flex;align-items:center;padding:6px 10px;border-radius:999px;background:#1f2937;color:#e5e7eb;font-size:12px">
+          Connecting...
+        </span>
         <button id="enter-auction" class="btn btn-live hidden">▶ Enter Auction</button>
       </div>
     </section>
@@ -98,12 +102,21 @@
       <div class="auction-stage">
         <div class="stage-layout">
           <div class="stage-main">
+            <button id="ao-exit" class="exit-auction-btn" title="Exit auction view">✕ Exit</button>
             <div class="stage-top">
               <span class="live-badge">● LIVE</span>
               <span id="ao-counter" class="stage-counter"></span>
             </div>
             <div class="player-photo-wrap">
-              <img id="ao-photo" class="player-photo player-thumb" alt="Player"
+              <div id="ao-photo-placeholder" class="stage-photo-placeholder hidden" aria-hidden="true">
+                <svg viewBox="0 0 96 128" role="presentation" focusable="false">
+                  <circle cx="48" cy="31" r="20" />
+                  <path d="M12 119c2-29 15-46 36-46s34 17 36 46H12z" />
+                  <path d="m25 85 23 14 23-14-6-10H31z" />
+                </svg>
+                <span id="ao-photo-initials"></span>
+              </div>
+              <img id="ao-photo" class="player-photo player-thumb" alt=""
                 role="button" tabindex="0" aria-label="View full player photo" />
             </div>
             <h2 id="ao-name" class="stage-name">—</h2>
@@ -131,10 +144,17 @@
         </div>
       </div>
       <div id="ao-message" class="ao-message hidden"></div>
-      <button id="ao-exit" class="exit-auction-btn" title="Exit auction view">✕ Exit</button>
       <button id="ao-rejoin" class="rejoin-btn hidden">● Watch Live</button>
     </div>
   </main>
+
+  <section id="auction-ended-screen" class="auction-ended-screen hidden" aria-live="polite">
+    <div class="auction-ended-card">
+      <h2>Auction has ended</h2>
+      <p id="auction-ended-count">0 players sold</p>
+      <a class="btn btn-primary" href="index.html">Back to Home</a>
+    </div>
+  </section>
 
   <footer class="site-footer">
     <div class="container">
@@ -142,6 +162,6 @@
     </div>
   </footer>
 
-  <script src="app.js?v=8"></script>
+  <script src="app.js?v=17"></script>
 </body>
 </html>

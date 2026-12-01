@@ -218,9 +218,311 @@ function saveDB(db) {
 }
 
 const db = loadDB();
+let liveAuctionRevision = 0;
+let liveAuctionRevisionInitialized = false;
+let liveAuctionWriteQueue = Promise.resolve();
+let liveAuctionRow = null;
+let liveAuctionRowReadable = false;
+let liveAuctionConnectionAvailable = false;
+let liveAuctionStatusInitialReadComplete = false;
+let liveAuctionStatusRevision = -1;
+let liveAuctionStatusTimestamp = 0;
+let liveAuctionStatusChannel = null;
+let liveAuctionStatusRetryTimer = null;
+let liveAuctionStatusFetch = null;
+let liveAuctionKeepaliveTimer = null;
+let liveAuctionSyncWarning = null;
+let liveAuctionSyncWarningOptions = null;
+const liveAuctionStatusListeners = new Set();
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function isAuctionLive() {
+  if (liveAuctionRowReadable) {
+    return liveAuctionRow?.live === true;
+  }
+  if (document.getElementById("enter-auction")) return false;
+  return !!db.auction.live;
+}
+
+function notifyAuctionLiveStatus() {
+  refreshAuctionLiveUI();
+  const status = liveAuctionRowReadable ? liveAuctionRow : null;
+  const metadata = {
+    connected: liveAuctionConnectionAvailable,
+    initialReadComplete: liveAuctionStatusInitialReadComplete,
+    readable: liveAuctionRowReadable,
+  };
+  liveAuctionStatusListeners.forEach(listener => listener(status, metadata));
+}
+
+function acceptAuctionLiveStatus(state, readable, connected = readable) {
+  liveAuctionConnectionAvailable = !!connected;
+  const hasStatus = state && typeof state === "object" &&
+    Object.keys(state).length > 0 &&
+    ["live", "ended", "rev", "ts"].some(key =>
+      Object.prototype.hasOwnProperty.call(state, key));
+  if (readable && hasStatus) {
+    const revision = Number.isFinite(Number(state.rev)) ? Number(state.rev) : 0;
+    const timestamp = Number(state.ts) || 0;
+    const isNewAuction = state.live === true &&
+      timestamp > liveAuctionStatusTimestamp && state.lastEvent?.type === "reset";
+    if (readable && revision <= liveAuctionStatusRevision && !isNewAuction) {
+      liveAuctionConnectionAvailable = !!connected;
+    } else {
+      liveAuctionRow = state;
+      liveAuctionRowReadable = true;
+      liveAuctionStatusRevision = revision;
+      liveAuctionStatusTimestamp = Math.max(liveAuctionStatusTimestamp, timestamp);
+    }
+  } else {
+    liveAuctionConnectionAvailable = false;
+  }
+  notifyAuctionLiveStatus();
+}
+
+async function refreshAuctionLiveStatus() {
+  if (liveAuctionStatusFetch) return liveAuctionStatusFetch;
+  liveAuctionStatusFetch = (async () => {
+    try {
+      let timeout;
+      const readStatus = async () => {
+        const client = sbClient || await getSupabaseClient();
+        if (!client) throw new Error("Supabase client is unavailable.");
+        const { data, error } = await client
+          .from("live_auction").select("state").eq("id", 1).maybeSingle();
+        if (error) throw error;
+        return data;
+      };
+      const data = await Promise.race([
+        readStatus(),
+        new Promise((resolve, reject) => {
+          timeout = setTimeout(() => reject(new Error("Timed out reading live auction status.")), 4000);
+        }),
+      ]).finally(() => clearTimeout(timeout));
+      acceptAuctionLiveStatus(data?.state || null,
+        !!data?.state && typeof data.state === "object", true);
+    } catch (error) {
+      acceptAuctionLiveStatus(null, false, false);
+      console.warn("Could not read live auction status; keeping the last known screen.", error);
+    } finally {
+      liveAuctionStatusFetch = null;
+      liveAuctionStatusInitialReadComplete = true;
+      notifyAuctionLiveStatus();
+    }
+  })();
+  return liveAuctionStatusFetch;
+}
+
+function scheduleAuctionLiveStatusReconnect() {
+  if (liveAuctionStatusRetryTimer) return;
+  liveAuctionStatusRetryTimer = setTimeout(() => {
+    liveAuctionStatusRetryTimer = null;
+    subscribeAuctionLiveStatus();
+  }, 1500);
+}
+
+async function subscribeAuctionLiveStatus() {
+  if (liveAuctionStatusChannel) return;
+  try {
+    const client = sbClient || await getSupabaseClient();
+    if (!client) return;
+    liveAuctionStatusChannel = client.channel("auction_live_status")
+      .on("postgres_changes",
+        { event: "*", schema: "public", table: "live_auction", filter: "id=eq.1" },
+        payload => {
+          if (payload.new?.state && typeof payload.new.state === "object") {
+            acceptAuctionLiveStatus(payload.new.state, true);
+          } else {
+            refreshAuctionLiveStatus();
+          }
+        })
+      .subscribe(status => {
+        if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+          liveAuctionStatusChannel = null;
+          liveAuctionConnectionAvailable = false;
+          notifyAuctionLiveStatus();
+          refreshAuctionLiveStatus();
+          scheduleAuctionLiveStatusReconnect();
+        }
+      });
+  } catch (error) {
+    liveAuctionStatusChannel = null;
+    console.warn("Could not subscribe to live auction status.", error);
+    scheduleAuctionLiveStatusReconnect();
+  }
+}
+
+function startAuctionLiveStatusSync() {
+  refreshAuctionLiveStatus();
+  subscribeAuctionLiveStatus();
+  setInterval(refreshAuctionLiveStatus, 3000);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") refreshAuctionLiveStatus();
+  });
+}
+
+function setLiveAuctionSyncWarning(visible, options = null) {
+  if (session.role !== "admin") return;
+  if (!visible && !liveAuctionSyncWarning) return;
+  if (!liveAuctionSyncWarning) {
+    const warning = document.createElement("div");
+    warning.setAttribute("role", "status");
+    warning.style.cssText = "position:fixed;top:12px;right:12px;z-index:11002;display:flex;align-items:center;gap:10px;padding:8px 12px;border:1px solid #f59e0b;border-radius:10px;background:#1f2937;color:#fff;font:600 13px/1.3 sans-serif;box-shadow:0 6px 20px rgba(0,0,0,.3)";
+    warning.classList.add("hidden");
+    const label = document.createElement("span");
+    label.textContent = "Live sync failed";
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.textContent = "Retry";
+    retry.style.cssText = "border:0;border-radius:7px;padding:5px 10px;background:#f59e0b;color:#111827;font-weight:700;cursor:pointer";
+    retry.addEventListener("click", () => {
+      retry.disabled = true;
+      retry.textContent = "Retrying…";
+      publishLiveAuctionState(liveAuctionSyncWarningOptions || {});
+    });
+    warning.append(label, retry);
+    document.body.appendChild(warning);
+    liveAuctionSyncWarning = { element: warning, retry };
+  }
+  if (options) liveAuctionSyncWarningOptions = options;
+  liveAuctionSyncWarning.element.classList.toggle("hidden", !visible);
+  liveAuctionSyncWarning.retry.disabled = false;
+  liveAuctionSyncWarning.retry.textContent = "Retry";
+}
+
+function startLiveAuctionKeepalive() {
+  if (liveAuctionKeepaliveTimer) return;
+  liveAuctionKeepaliveTimer = setInterval(() => {
+    if (session.role === "admin" && db.auction.live &&
+        overlay && !overlay.classList.contains("hidden")) {
+      publishLiveAuctionState();
+    }
+  }, 10000);
+}
+
+function stopLiveAuctionKeepalive() {
+  clearInterval(liveAuctionKeepaliveTimer);
+  liveAuctionKeepaliveTimer = null;
+}
+
+function publishLiveAuctionState({ resetRevision = false, ended = false } = {}) {
+  const writeOptions = { resetRevision, ended };
+  const auctionEvent = db.auction.lastEvent || {};
+  const selectedTeam = db.teams.find(team => team.name === squadTeamName) ||
+    db.teams.find(team => team.name === auctionEvent.team) || db.teams[0] || null;
+  const currentPlayer = (db.players || []).find(player =>
+    String(player.id) === String(db.auction.stagePlayerId));
+  const squad = selectedTeam
+    ? getTeamSquad(selectedTeam.name).sort((a, b) => {
+        const rank = player => player.captainFor === selectedTeam.name ? 0
+          : player.iconFor === selectedTeam.name ? 1 : 2;
+        return rank(a) - rank(b);
+      }).map(player => ({
+        name: player.name,
+        type: player.captainFor === selectedTeam.name ? "Captain"
+          : player.iconFor === selectedTeam.name ? "Icon" : "Player",
+        price: player.captainFor === selectedTeam.name || player.iconFor === selectedTeam.name
+          ? "Nil" : inr(player.soldPrice || 0),
+      }))
+    : [];
+  const state = {
+    live: !!db.auction.live,
+    stagePlayerId: db.auction.stagePlayerId ?? null,
+    nextPlayerId: stageQueue[0]?.id ?? null,
+    ended: ended === true && !db.auction.live,
+    startedAt: Number(db.auction.liveAt) || 0,
+    player: currentPlayer ? {
+      id: currentPlayer.id,
+      name: currentPlayer.name || "",
+      role: currentPlayer.role || "Player",
+      basePrice: Number(currentPlayer.basePrice) || 0,
+    } : null,
+    counts: {
+      sold: (db.auction.soldPlayers || []).length,
+      left: pendingPlayers().length,
+      unsold: (db.auction.unsoldPlayers || []).length,
+    },
+    lastEvent: {
+      type: String(auctionEvent.type || "update"),
+      team: auctionEvent.team || null,
+      player: auctionEvent.player || null,
+      price: auctionEvent.price == null || !Number.isFinite(Number(auctionEvent.price))
+        ? null : Number(auctionEvent.price),
+      ts: Number(auctionEvent.ts) || Date.now(),
+    },
+    teams: (db.teams || []).map(team => ({ id: team.id, name: team.name || "" })),
+    teamId: selectedTeam ? selectedTeam.id ?? null : null,
+    squad,
+    remainingPurse: selectedTeam ? remainingPurse(db, selectedTeam) : 0,
+    playersCount: squad.length,
+    ts: Date.now(),
+  };
+
+  const write = async () => {
+    let client;
+    try {
+      client = sbClient || await getSupabaseClient();
+      if (!client) throw new Error("Supabase client is unavailable.");
+      if (!liveAuctionRevisionInitialized) {
+        liveAuctionRevision = Math.max(0, liveAuctionStatusRevision);
+        if (liveAuctionRevision === 0) {
+          let timeout;
+          try {
+            const request = client
+              .from("live_auction").select("state").eq("id", 1).maybeSingle();
+            const { data, error } = await Promise.race([
+              request,
+              new Promise((resolve, reject) => {
+                timeout = setTimeout(() => reject(new Error("Timed out reading the live auction revision.")), 2000);
+              }),
+            ]).finally(() => clearTimeout(timeout));
+            if (error) throw error;
+            liveAuctionRevision = Math.max(0, Number(data?.state?.rev) || 0);
+          } catch (error) {
+            console.warn("Could not read the live auction revision; using a fresh revision.", error);
+          }
+        }
+        liveAuctionRevisionInitialized = true;
+      }
+
+      const previousRevision = Math.max(
+        liveAuctionRevision,
+        liveAuctionStatusRevision,
+        Number(liveAuctionRow?.rev) || 0
+      );
+      state.rev = resetRevision
+        ? (previousRevision > 0 ? previousRevision + 1 : Date.now())
+        : previousRevision + 1;
+      liveAuctionRevision = state.rev;
+
+      let lastError;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const { error } = await client.from("live_auction").upsert({
+            id: 1,
+            state,
+            updated_at: new Date(state.ts).toISOString(),
+          });
+          if (error) throw error;
+          setLiveAuctionSyncWarning(false);
+          acceptAuctionLiveStatus(state, true, true);
+          return;
+        } catch (error) {
+          lastError = error;
+        }
+      }
+      console.error("Could not sync live auction status after three attempts.", lastError);
+      setLiveAuctionSyncWarning(true, writeOptions);
+    } catch (error) {
+      console.error("Could not sync live auction status.", error);
+      setLiveAuctionSyncWarning(true, writeOptions);
+    }
+  };
+
+  liveAuctionWriteQueue = liveAuctionWriteQueue.then(write, write);
+}
 
 function slugifyTournamentName(value) {
   return String(value || "").trim().toLowerCase()
@@ -2075,8 +2377,13 @@ const aoCloseBtn = document.getElementById("ao-close");
 const aoTeamPicker = document.getElementById("ao-team-picker");
 const aoTeamSelect = document.getElementById("ao-team-select");
 const aoConfirmBtn = document.getElementById("ao-confirm-sold");
+const aoSoldPanelUnsoldBtn = document.getElementById("ao-sold-panel-unsold");
 const aoPriceInput = document.getElementById("ao-price");
 const aoPriceError = document.getElementById("ao-price-error");
+const aoUnsoldConfirm = document.getElementById("ao-unsold-confirm");
+const aoUnsoldConfirmPlayer = document.getElementById("ao-unsold-confirm-player");
+const aoUnsoldConfirmYes = document.getElementById("ao-unsold-confirm-yes");
+const aoUnsoldConfirmCancel = document.getElementById("ao-unsold-confirm-cancel");
 const aoSquadTeam = document.getElementById("ao-squad-team");
 const aoSquadBody = document.getElementById("ao-squad-body");
 const aoSquadPurse = document.getElementById("ao-squad-purse");
@@ -2085,6 +2392,7 @@ const confettiLayer = document.getElementById("ao-confetti");
 let stageQueue = [];
 let stageCurrent = null;
 let celebrating = false;
+let confirmingSoldPanelUnsold = false;
 let squadTeamName = null;
 let lastSoldRowId = null;
 
@@ -2225,6 +2533,7 @@ function showStagePlayer(p) {
   // Publish current player for mirrored viewers
   db.auction.stagePlayerId = p.id;
   saveDB(db);
+  publishLiveAuctionState();
 }
 
 function showUnsoldSummary() {
@@ -2248,6 +2557,7 @@ function showUnsoldSummary() {
   db.auction.stagePlayerId = null;
   db.auction.lastEvent = { type: "done", ts: Date.now() };
   saveDB(db);
+  publishLiveAuctionState();
 }
 
 function showNextStagePlayer() {
@@ -2261,6 +2571,7 @@ function showNextStagePlayer() {
       stageQueue = shuffle(again);
       db.auction.lastEvent = { type: "reauction", ts: Date.now(), count: again.length };
       saveDB(db);
+      publishLiveAuctionState();
       renderSquadPanel(db);
       stageToast(`🔁 ${again.length} unsold player(s) back in the draw`, "skip");
       showStagePlayer(stageQueue.shift());
@@ -2278,6 +2589,7 @@ function showNextStagePlayer() {
     db.auction.stagePlayerId = null;
     db.auction.lastEvent = { type: "unsold-soon", ts: Date.now() };
     saveDB(db);
+    publishLiveAuctionState();
     setTimeout(() => {
       if (!stageQueue.length && overlay && !overlay.classList.contains("hidden")) {
         showUnsoldSummary();
@@ -2327,11 +2639,13 @@ function openAuctionStage() {
   aoSkipBtn?.classList.remove("hidden");
   if (aoTeamPicker) aoTeamPicker.classList.add("hidden");
   overlay.classList.remove("hidden");
+  startLiveAuctionKeepalive();
   renderSquadPanel(db);
   showNextStagePlayer();
 }
 
 function closeAuctionStage() {
+  stopLiveAuctionKeepalive();
   if (overlay) overlay.classList.add("hidden");
 }
 
@@ -2344,6 +2658,23 @@ function stageToast(text, type) {
   aoMsgEl.className = "ao-message show " + type;
   clearTimeout(stageMsgTimer);
   stageMsgTimer = setTimeout(() => aoMsgEl.classList.remove("show"), 2600);
+}
+
+function markStagePlayerUnsold() {
+  if (!stageCurrent || celebrating) return false;
+  const player = stageCurrent;
+  assignPlayerToTeam(player.id, "— None —");
+  db.auction.unsoldPlayers = db.auction.unsoldPlayers || [];
+  if (!db.auction.unsoldPlayers.includes(player.id)) {
+    db.auction.unsoldPlayers.push(player.id);
+  }
+  db.auction.lastEvent = { type: "unsold", player: player.name, ts: Date.now() };
+  saveDB(db);
+  publishLiveAuctionState();
+  renderSquadPanel(db);
+  stageToast(`${player.name} — UNSOLD`, "unsold");
+  showNextStagePlayer();
+  return true;
 }
 
 if (overlay) {
@@ -2397,6 +2728,7 @@ if (overlay) {
     lastSoldRowId = stageCurrent.id;
     db.auction.lastEvent = { type: "sold", team: teamName, player: stageCurrent.name, price: soldPrice, pid: stageCurrent.id, ts: Date.now() };
     saveDB(db);
+    publishLiveAuctionState();
     renderSquadPanel(db);
     stageToast(`SOLD → ${teamName} @ ${inr(soldPrice)} (${stageCurrent.name})`, "sold");
 
@@ -2414,35 +2746,68 @@ if (overlay) {
 
   // UNSOLD → mark unsold → next player
   aoUnsoldBtn?.addEventListener("click", () => {
-    if (!stageCurrent || celebrating) return;
-    assignPlayerToTeam(stageCurrent.id, "— None —");
-    db.auction.unsoldPlayers = db.auction.unsoldPlayers || [];
-    if (!db.auction.unsoldPlayers.includes(stageCurrent.id)) {
-      db.auction.unsoldPlayers.push(stageCurrent.id);
+    markStagePlayerUnsold();
+  });
+
+  aoSoldPanelUnsoldBtn?.addEventListener("click", () => {
+    if (!stageCurrent || celebrating || confirmingSoldPanelUnsold) return;
+    if (aoUnsoldConfirmPlayer) aoUnsoldConfirmPlayer.textContent = stageCurrent.name || "player";
+    aoUnsoldConfirm?.classList.remove("hidden");
+    aoUnsoldConfirmCancel?.focus();
+  });
+  aoUnsoldConfirmCancel?.addEventListener("click", () => {
+    if (confirmingSoldPanelUnsold) return;
+    aoUnsoldConfirm?.classList.add("hidden");
+    aoSoldPanelUnsoldBtn?.focus();
+  });
+  aoUnsoldConfirm?.addEventListener("click", event => {
+    if (event.target === aoUnsoldConfirm && !confirmingSoldPanelUnsold) {
+      aoUnsoldConfirm.classList.add("hidden");
+      aoSoldPanelUnsoldBtn?.focus();
     }
-    db.auction.lastEvent = { type: "unsold", player: stageCurrent.name, ts: Date.now() };
-    saveDB(db);
-    renderSquadPanel(db);
-    stageToast(`${stageCurrent.name} — UNSOLD`, "unsold");
-    showNextStagePlayer();
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key !== "Escape" || aoUnsoldConfirm?.classList.contains("hidden") ||
+        confirmingSoldPanelUnsold) return;
+    event.preventDefault();
+    aoUnsoldConfirm.classList.add("hidden");
+    aoSoldPanelUnsoldBtn?.focus();
+  });
+  aoUnsoldConfirmYes?.addEventListener("click", () => {
+    if (confirmingSoldPanelUnsold || !stageCurrent || celebrating) return;
+    confirmingSoldPanelUnsold = true;
+    aoUnsoldConfirmYes.disabled = true;
+    if (aoUnsoldConfirmCancel) aoUnsoldConfirmCancel.disabled = true;
+    aoUnsoldConfirm?.classList.add("hidden");
+    aoTeamPicker?.classList.add("hidden");
+    try {
+      markStagePlayerUnsold();
+    } finally {
+      confirmingSoldPanelUnsold = false;
+      aoUnsoldConfirmYes.disabled = false;
+      if (aoUnsoldConfirmCancel) aoUnsoldConfirmCancel.disabled = false;
+    }
   });
 
   aoSquadTeam?.addEventListener("change", () => {
     squadTeamName = aoSquadTeam.value;
     renderSquadPanel(db);
+    publishLiveAuctionState();
   });
   aoTeamSelect?.addEventListener("change", () => {
     if (aoTeamSelect.value) {
       squadTeamName = aoTeamSelect.value;
       renderSquadPanel(db);
+      publishLiveAuctionState();
     }
   });
 
   aoCloseBtn?.addEventListener("click", () => {
-    closeAuctionStage();
     // Also end the auction entirely
     db.auction.live = false;
     saveDB(db);
+    closeAuctionStage();
+    publishLiveAuctionState({ ended: true });
     refreshAuctionLiveUI();
   });
 }
@@ -2455,21 +2820,51 @@ function initViewerStage() {
   const msgEl = document.getElementById("ao-message");
   const vOverlay = document.getElementById("auction-overlay");
   const vPhoto = document.getElementById("ao-photo");
+  const vPhotoPlaceholder = document.getElementById("ao-photo-placeholder");
+  const vPhotoInitials = document.getElementById("ao-photo-initials");
   const vName = document.getElementById("ao-name");
   const vDetails = document.getElementById("ao-details");
   const vCounter = document.getElementById("ao-counter");
-  const vMyTeam = document.getElementById("ao-myteam");
+  const vSquadTeam = document.getElementById("ao-squad-team");
+  const vSquadBody = document.getElementById("ao-squad-body");
+  const vSquadPurse = document.getElementById("ao-squad-purse");
+  const vSquadCount = document.getElementById("ao-squad-count");
   const vExit = document.getElementById("ao-exit");
   const vRejoin = document.getElementById("ao-rejoin");
   const vEnter = document.getElementById("enter-auction");
-  let lastPlayerId = null, lastEventTs = 0, msgTimer = null, firstTick = true;
+  const vSyncStatus = document.getElementById("live-auction-sync-status");
+  const vEnded = document.getElementById("auction-ended-screen");
+  const vEndedCount = document.getElementById("auction-ended-count");
+  const viewerOpenedAt = Date.now();
+  let lastPlayerId = null, lastEventTs = 0, msgTimer = null, firstState = true;
+  let currentLiveState = null;
+  let currentLiveMetadata = {
+    connected: liveAuctionConnectionAvailable,
+    initialReadComplete: liveAuctionStatusInitialReadComplete,
+    readable: liveAuctionRowReadable,
+  };
+  let lastAuctionStartedAt = 0;
+  let lastResetEventTs = 0;
+  let photoRequestGeneration = 0;
+  const photoCache = new Map();
+  const photoRequests = new Map();
+  const missingPlayerFetches = new Set();
   let viewerExited = false;
   let viewerJoined = false;
 
+  const nav = document.querySelector(".site-header");
+  const updateNavHeight = () => {
+    if (nav) document.documentElement.style.setProperty("--nav-h", `${nav.getBoundingClientRect().height}px`);
+  };
+  updateNavHeight();
+  window.addEventListener("resize", updateNavHeight, { passive: true });
+  if (window.ResizeObserver && nav) new ResizeObserver(updateNavHeight).observe(nav);
+
   vEnter?.addEventListener("click", () => {
+    if (!isAuctionLive()) return;
     viewerJoined = true;
     viewerExited = false;
-    tick();
+    renderCurrentState();
   });
   vExit?.addEventListener("click", () => {
     viewerExited = true;
@@ -2479,31 +2874,277 @@ function initViewerStage() {
   vRejoin?.addEventListener("click", () => {
     viewerExited = false;
     vRejoin.classList.add("hidden");
-    tick();
+    renderCurrentState();
   });
 
   function showMsg(text, type) {
+    if (!msgEl) return;
     msgEl.textContent = text;
     msgEl.className = "ao-message show " + type;
     clearTimeout(msgTimer);
     msgTimer = setTimeout(() => msgEl.classList.remove("show"), 2600);
   }
-  document.getElementById("ao-squad-team")?.addEventListener("change", e => {
-    squadTeamName = e.target.value;
-    if (remoteSnapshot) renderSquadPanel(remoteSnapshot);
+
+  function clearPlayer() {
+    lastPlayerId = null;
+    vPhoto?.removeAttribute("src");
+    vPhoto?.classList.add("hidden");
+    vPhoto?.removeAttribute("data-player-id");
+    vPhotoPlaceholder?.classList.add("hidden");
+    if (vName) vName.textContent = "Waiting for players…";
+    if (vDetails) vDetails.innerHTML = "";
+    if (vCounter) vCounter.textContent = "";
+  }
+
+  function showEnded(state) {
+    const sold = Number(state?.counts?.sold) || 0;
+    if (vEndedCount) vEndedCount.textContent = `${sold} player${sold === 1 ? "" : "s"} sold`;
+    vEnded?.classList.remove("hidden");
+    vOverlay.classList.add("hidden");
+    vExit?.classList.add("hidden");
+    vEnter?.classList.add("hidden");
+    vRejoin?.classList.add("hidden");
+    viewerJoined = false;
+    viewerExited = false;
+    clearPlayer();
+  }
+
+  function updateSyncStatus(metadata, stale = false) {
+    if (!vSyncStatus) return;
+    if (metadata?.connected && metadata?.readable && !stale) {
+      vSyncStatus.classList.add("hidden");
+      return;
+    }
+    vSyncStatus.textContent = metadata?.initialReadComplete ? "Reconnecting..." : "Connecting...";
+    vSyncStatus.classList.remove("hidden");
+  }
+
+  function isFreshAuctionEnd(state, metadata) {
+    if (!metadata?.readable || !state || state.ended !== true || state.live === true) return false;
+    const rowTimestamp = Number(state.ts) || 0;
+    const startedAt = Math.max(lastAuctionStartedAt, Number(state.startedAt) || 0);
+    return rowTimestamp > viewerOpenedAt || (startedAt > 0 && rowTimestamp > startedAt);
+  }
+
+  function showPhotoPlaceholder(player) {
+    if (!vPhotoPlaceholder) return;
+    vPhoto?.removeAttribute("src");
+    vPhoto?.classList.add("hidden");
+    vPhotoPlaceholder.classList.remove("hidden");
+    const words = String(player?.name || "").trim().split(/\s+/).filter(Boolean);
+    const initials = words.length > 1
+      ? `${words[0][0]}${words[words.length - 1][0]}`
+      : (words[0] || "??").slice(0, 2);
+    if (vPhotoInitials) vPhotoInitials.textContent = initials.toUpperCase();
+  }
+
+  function showPlayerPhoto(playerId, player) {
+    const photo = photoCache.get(String(playerId));
+    if (!photo || !vPhoto) {
+      showPhotoPlaceholder(player);
+      return;
+    }
+    vPhoto.dataset.playerId = String(playerId);
+    if (vPhoto.getAttribute("src") !== photo) vPhoto.src = photo;
+    vPhoto.classList.remove("hidden");
+    vPhotoPlaceholder?.classList.add("hidden");
+  }
+
+  vPhoto?.addEventListener("error", () => {
+    const failedId = vPhoto.dataset.playerId;
+    if (failedId && String(currentLiveState?.stagePlayerId) !== failedId) return;
+    if (failedId) photoCache.set(failedId, null);
+    showPhotoPlaceholder(currentLiveState?.player);
   });
 
-  function tick() {
-    let remote = remoteSnapshot;
-    if (!remote) {
-      try { remote = JSON.parse(localStorage.getItem(DB_KEY)); } catch { return; }
+  function wait(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  function withTimeout(promise, ms, message) {
+    let timer;
+    return Promise.race([
+      promise,
+      new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), ms);
+      }),
+    ]).finally(() => clearTimeout(timer));
+  }
+
+  async function fetchPlayersForPhoto() {
+    const client = sbClient || await getSupabaseClient();
+    if (!client) throw new Error("Supabase client is unavailable.");
+    const { data, error } = await withTimeout(
+      client.from("app_state").select("players:data->players").eq("id", 1).maybeSingle(),
+      10000,
+      "Timed out loading player photos."
+    );
+    if (error) throw error;
+    const players = data?.players || data?.["data->players"];
+    if (!Array.isArray(players)) throw new Error("Player data is unavailable for photo loading.");
+    return players;
+  }
+
+  function requestPlayerPhoto(playerId) {
+    if (playerId == null) return Promise.resolve(null);
+    const key = String(playerId);
+    if (photoCache.has(key)) return Promise.resolve(photoCache.get(key));
+    if (photoRequests.has(key)) return photoRequests.get(key);
+    const generation = photoRequestGeneration;
+    let request;
+    request = (async () => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const players = await fetchPlayersForPhoto();
+          const player = players.find(item => String(item.id) === key);
+          if (player?.photo) {
+            if (generation === photoRequestGeneration) photoCache.set(key, player.photo);
+            if (String(currentLiveState?.stagePlayerId) === key) {
+              showPlayerPhoto(key, currentLiveState.player);
+            }
+            return player.photo;
+          }
+          if (!player) throw new Error("Player photo record was not found.");
+        } catch (error) {
+          if (attempt === 2) {
+            console.warn(`Could not load the photo for player ${key}.`, error);
+          }
+        }
+        if (attempt < 2) await wait(2000);
+      }
+      if (generation === photoRequestGeneration) photoCache.set(key, null);
+      return null;
+    })().finally(() => {
+      if (photoRequests.get(key) === request) photoRequests.delete(key);
+    });
+    photoRequests.set(key, request);
+    return request;
+  }
+
+  async function fetchMissingPlayerOnce(playerId) {
+    const key = String(playerId);
+    if (missingPlayerFetches.has(key)) return;
+    missingPlayerFetches.add(key);
+    const generation = photoRequestGeneration;
+    try {
+      const client = sbClient || await getSupabaseClient();
+      if (!client) throw new Error("Supabase client is unavailable.");
+      const { data, error } = await withTimeout(
+        client.from("app_state").select("data").eq("id", 1).maybeSingle(),
+        10000,
+        "Timed out loading player data."
+      );
+      if (error) throw error;
+      const player = (data?.data?.players || []).find(item => String(item.id) === key);
+      if (!player) throw new Error(`Player ${key} was not found in app_state.`);
+      if (player.photo && generation === photoRequestGeneration) {
+        photoCache.set(key, player.photo);
+        if (String(currentLiveState?.stagePlayerId) === key) {
+          showPlayerPhoto(key, currentLiveState.player);
+        }
+      }
+    } catch (error) {
+      console.warn("Could not refresh missing live player data.", error);
     }
-    if (!remote || !remote.auction || !remote.auction.live) {
+  }
+
+  function renderSquadFromStatus(state) {
+    const teams = Array.isArray(state.teams) ? state.teams : [];
+    const team = teams.find(item => String(item.id) === String(state.teamId));
+    if (vSquadTeam) {
+      vSquadTeam.innerHTML = teams.map(item =>
+        `<option value="${esc(item.id)}">${esc(item.name)}</option>`).join("");
+      vSquadTeam.value = team ? String(team.id) : "";
+      vSquadTeam.disabled = true;
+    }
+    const rows = Array.isArray(state.squad) ? state.squad : [];
+    if (vSquadBody) {
+      vSquadBody.innerHTML = rows.length
+        ? rows.map((row, index) => `<tr>
+            <td>${index + 1}</td>
+            <td>${esc(row.name)}</td>
+            <td class="squad-type">${esc(row.type)}</td>
+            <td>${esc(row.price)}</td>
+          </tr>`).join("")
+        : `<tr><td colspan="4" class="squad-empty">No squad yet</td></tr>`;
+    }
+    if (vSquadPurse) {
+      vSquadPurse.textContent = team
+        ? `Remaining Purse: ${inr(state.remainingPurse)}`
+        : "";
+    }
+    if (vSquadCount) {
+      vSquadCount.textContent = team
+        ? `Players: ${Number(state.playersCount) || rows.length}`
+        : "";
+    }
+  }
+
+  function renderPlayerFromStatus(state) {
+    const player = state.player && String(state.player.id) === String(state.stagePlayerId)
+      ? state.player : null;
+    if (!player) {
+      vName.textContent = "Loading player...";
+      vDetails.innerHTML = "";
+      showPhotoPlaceholder(null);
+      fetchMissingPlayerOnce(state.stagePlayerId);
+    } else {
+      vName.textContent = player.name || "Loading player...";
+      vDetails.innerHTML = `
+        <span class="badge">${esc(player.role || "Player")}</span>
+        <span class="stage-price">Base: ₹${(Number(player.basePrice) || 0).toLocaleString("en-IN")}</span>`;
+      showPlayerPhoto(state.stagePlayerId, player);
+      if (!photoCache.has(String(state.stagePlayerId))) requestPlayerPhoto(state.stagePlayerId);
+    }
+    const counts = state.counts || {};
+    vCounter.textContent = `${Number(counts.sold) || 0} sold · ${Number(counts.left) || 0} left · ${Number(counts.unsold) || 0} unsold`;
+  }
+
+  function showStageEvent(state) {
+    const event = state.lastEvent || {};
+    if (!event.ts || event.ts <= lastEventTs) return;
+    lastEventTs = event.ts;
+    if (event.type === "sold") {
+      showMsg(`SOLD → ${event.team || "team"} @ ₹${(event.price || 0).toLocaleString("en-IN")} (${event.player || ""})`, "sold");
+      showConfetti();
+    } else if (event.type === "unsold") {
+      showMsg(`${event.player || "Player"} — UNSOLD`, "unsold");
+    } else if (event.type === "unsold-soon") {
+      showMsg("Unsold players appearing…", "unsold");
+    } else if (event.type === "reauction") {
+      showMsg("Unsold players back in the draw", "skip");
+    } else if (event.type === "undo-sold") {
+      showMsg(`${event.player || "Player"} returned to the auction`, "skip");
+    } else if (event.type === "done") {
+      showMsg("Auction finished", "done");
+    }
+  }
+
+  function renderCurrentState() {
+    const state = currentLiveState;
+    const metadata = currentLiveMetadata;
+    if (!state || !metadata.readable) {
+      updateSyncStatus(metadata);
+      return;
+    }
+    if (isAuctionLive()) {
+      updateSyncStatus(metadata);
+      vEnded?.classList.add("hidden");
+    } else if (isFreshAuctionEnd(state, metadata)) {
+      updateSyncStatus(metadata);
+      showEnded(state);
+      return;
+    } else {
+      updateSyncStatus(metadata, state.ended === true);
+      if (state.ended === true) return;
+      vEnded?.classList.add("hidden");
       vOverlay.classList.add("hidden");
       vExit?.classList.add("hidden");
       vEnter?.classList.add("hidden");
       vRejoin?.classList.add("hidden");
       viewerJoined = false;
+      viewerExited = false;
+      clearPlayer();
       return;
     }
     const inStage = viewerJoined && !viewerExited;
@@ -2513,100 +3154,62 @@ function initViewerStage() {
     if (viewerExited) vRejoin?.classList.remove("hidden");
     else vRejoin?.classList.add("hidden");
 
-    const ln = document.getElementById("live-auction-name");
-    if (ln && remote.auction && remote.auction.name) ln.textContent = remote.auction.name;
+    if (state.nextPlayerId != null) requestPlayerPhoto(state.nextPlayerId);
+    if (state.stagePlayerId != null) requestPlayerPhoto(state.stagePlayerId);
     if (!inStage) return;
 
-    const ev = remote.auction.lastEvent;
-    if (firstTick) {
-      // Don't replay the previous event on load/refresh — just record its timestamp
-      lastEventTs = ev && ev.ts ? ev.ts : 0;
-      firstTick = false;
+    showStageEvent(state);
+    renderSquadFromStatus(state);
+    const playerId = state.stagePlayerId;
+    if (playerId !== lastPlayerId) {
+      lastPlayerId = playerId;
+      if (playerId == null) clearPlayer();
     }
-    if (ev && ev.ts > lastEventTs) {
-      lastEventTs = ev.ts;
-      if (ev.type === "sold") {
-        showMsg(`SOLD → ${ev.team || "team"} @ ₹${(ev.price || 0).toLocaleString("en-IN")} (${ev.player || ""})`, "sold");
-        showConfetti();
-        if (ev.team) squadTeamName = ev.team;
-        if (ev.pid) lastSoldRowId = ev.pid;
-      } else if (ev.type === "unsold") {
-        showMsg(`${ev.player || "Player"} — UNSOLD`, "unsold");
-      } else if (ev.type === "unsold-soon") {
-        showMsg("Unsold players appearing…", "unsold");
-      } else if (ev.type === "reauction") {
-        showMsg(`🔁 ${ev.count || ""} unsold player(s) back in the draw`, "skip");
-      } else if (ev.type === "undo-sold") {
-        showMsg(`${ev.player || "Player"} returned to the auction`, "skip");
-      } else if (ev.type === "done") {
-        showMsg("Auction finished", "done");
-      }
-    }
-
-    // Owner HUD: purse remaining + players bought (top-right)
-    if (vMyTeam) {
-      const myTeam = (remote.teams || []).find(t =>
-        (t.email || "").trim().toLowerCase() === (session.email || "").toLowerCase());
-      if (session.role === "owner" && myTeam) {
-        const purse = myTeam.purse || myTeam.budget || 0;
-        const left = Math.max(0, purse - teamSoldSum(remote, myTeam));
-        const count = getTeamSquad(myTeam.name, remote).length;
-        vMyTeam.textContent = `💰 ₹${left.toLocaleString("en-IN")} left · ${count} player${count === 1 ? "" : "s"}`;
-        vMyTeam.classList.remove("hidden");
-      } else {
-        vMyTeam.classList.add("hidden");
-      }
-    }
-
-    renderSquadPanel(remote);
-
-    const pid = remote.auction.stagePlayerId;
-    if (pid !== lastPlayerId) {
-      lastPlayerId = pid;
-      const p = remote.players.find(x => x.id === pid);
-      if (p) {
-        if (p.photo) { vPhoto.src = p.photo; vPhoto.classList.remove("hidden"); }
-        else { vPhoto.removeAttribute("src"); vPhoto.classList.add("hidden"); }
-        vName.textContent = p.name || "—";
-        const sold = (remote.auction.soldPlayers || []).length;
-        const unsold = (remote.auction.unsoldPlayers || []).length;
-        const left = remote.players.filter(x =>
-          !(remote.auction.soldPlayers || []).includes(x.id) &&
-          !(remote.auction.unsoldPlayers || []).includes(x.id) &&
-          !x.soldTo && !x.iconFor && !x.captainFor).length;
-        vCounter.textContent = `${sold} sold · ${left} left · ${unsold} unsold`;
-        vDetails.innerHTML = `
-          <span class="badge">${esc(p.role || "Player")}</span>
-          <span class="stage-price">Base: ₹${(p.basePrice || 0).toLocaleString("en-IN")}</span>
-          ${p.soldTo ? `<div class="stage-team">${esc(p.soldTo)}</div>` : ""}`;
-      } else {
-        vName.textContent = "Waiting for players…";
-        vDetails.innerHTML = "";
-        vPhoto.classList.add("hidden");
-        vCounter.textContent = "";
-      }
-    }
+    if (playerId != null) renderPlayerFromStatus(state);
   }
 
-  if (sbClient) {
-    sbClient
-      .channel("app_state_live")
-      .on("postgres_changes",
-        { event: "*", schema: "public", table: "app_state" },
-        payload => { remoteSnapshot = payload.new?.data; tick(); })
-      .subscribe();
-  } else {
-    setInterval(tick, 800);
-    window.addEventListener("storage", tick);
+  function acceptLiveState(state, metadata = currentLiveMetadata) {
+    currentLiveMetadata = metadata || currentLiveMetadata;
+    const wasOnEndedScreen = !!vEnded && !vEnded.classList.contains("hidden");
+    if (state?.live === true && wasOnEndedScreen) {
+      viewerJoined = true;
+      viewerExited = false;
+    }
+    if (state?.live === true) {
+      const startedAt = Number(state.startedAt) ||
+        (state.lastEvent?.type === "reset" ? Number(state.lastEvent.ts) || 0 : 0);
+      lastAuctionStartedAt = Math.max(lastAuctionStartedAt, startedAt);
+    }
+    if (state?.live === true && state.lastEvent?.type === "reset" &&
+        state.lastEvent.ts && state.lastEvent.ts !== lastResetEventTs) {
+      lastResetEventTs = state.lastEvent.ts;
+      photoRequestGeneration++;
+      photoCache.clear();
+      photoRequests.clear();
+      missingPlayerFetches.clear();
+      lastPlayerId = null;
+      vPhoto?.removeAttribute("src");
+      vPhoto?.classList.add("hidden");
+      vPhotoPlaceholder?.classList.add("hidden");
+    }
+    if (firstState && state) {
+      lastEventTs = Number(state.lastEvent?.ts) || 0;
+      firstState = false;
+    }
+    currentLiveState = state;
+    renderCurrentState();
   }
-  tick();
+  liveAuctionStatusListeners.add(acceptLiveState);
+  acceptLiveState(liveAuctionRowReadable ? liveAuctionRow : null, currentLiveMetadata);
 }
 
 function refreshAuctionLiveUI() {
-  const live = !!db.auction.live;
+  const live = isAuctionLive();
   const isAdmin = session.role === "admin";
 
   if (liveBadge) liveBadge.classList.toggle("hidden", !live);
+  document.querySelectorAll(".scorecard-header-actions .live-badge")
+    .forEach(badge => badge.classList.toggle("hidden", !live));
   if (startAuctionBtn) startAuctionBtn.classList.toggle("hidden", live || !isAdmin);
   if (endAuctionBtn) endAuctionBtn.classList.toggle("hidden", !live || !isAdmin);
   if (resetAuctionBtn) resetAuctionBtn.classList.toggle("hidden", live || !isAdmin);
@@ -2630,6 +3233,7 @@ startAuctionBtn?.addEventListener("click", () => {
   celebrating = false;
   updateUndoSaleButton();
   saveDB(db);
+  publishLiveAuctionState({ resetRevision: true });
   refreshAuctionLiveUI();
   // Full-screen player draw appears after a short delay
   setTimeout(() => { if (db.auction.live) openAuctionStage(); }, 4000);
@@ -2643,6 +3247,7 @@ resetAuctionBtn?.addEventListener("click", () => {
   stageCurrent = null;
   celebrating = false;
   saveDB(db);
+  publishLiveAuctionState();
   closeAuctionStage();
   updateUndoSaleButton();
   refreshAuctionLiveUI();
@@ -2650,6 +3255,7 @@ resetAuctionBtn?.addEventListener("click", () => {
 endAuctionBtn?.addEventListener("click", () => {
   db.auction.live = false;
   saveDB(db);
+  publishLiveAuctionState({ ended: true });
   closeAuctionStage();
   refreshAuctionLiveUI();
 });
@@ -5660,6 +6266,7 @@ async function boot() {
   window.__renderTournamentCards?.();
   initializeCelebrationSync();
   startLiveSync();
+  startAuctionLiveStatusSync();
   initViewerStage();
   paintUI();
 

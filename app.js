@@ -2313,9 +2313,11 @@ function bindListSection(key, fields, renderItem, filter) {
   const playerPhotoPlaceholder = key === "players" ? form.querySelector("#photo-placeholder") : null;
   const playerPhotoRemove = key === "players" ? form.querySelector("#photo-remove") : null;
   const playerRoleError = key === "players" ? form.querySelector("#player-role-error") : null;
+  const teamLogoInput = key === "teams" ? form.elements.logo : null;
   let photoRemoved = false;
   let originalPhoto = "";
   let previewObjectUrl = null;
+  let teamLogoPreviewObjectUrl = null;
 
   function clearPlayerRoleError() {
     if (!playerRoleError) return;
@@ -2338,6 +2340,12 @@ function bindListSection(key, fields, renderItem, filter) {
     previewObjectUrl = null;
   }
 
+  function releaseTeamLogoPreviewObjectUrl() {
+    if (!teamLogoPreviewObjectUrl) return;
+    URL.revokeObjectURL(teamLogoPreviewObjectUrl);
+    teamLogoPreviewObjectUrl = null;
+  }
+
   function setPlayerPhotoPreview(source) {
     if (!playerPhotoPreview || !playerPhotoPlaceholder || !playerPhotoRemove) return;
     if (source) {
@@ -2356,6 +2364,7 @@ function bindListSection(key, fields, renderItem, filter) {
   addBtn.addEventListener("click", () => {
     editingId = null;
     clearPlayerRoleError();
+    releaseTeamLogoPreviewObjectUrl();
     form.reset();
     photoRemoved = false;
     originalPhoto = "";
@@ -2385,6 +2394,22 @@ function bindListSection(key, fields, renderItem, filter) {
       photoRemoved = true;
       releasePreviewObjectUrl();
       setPlayerPhotoPreview("");
+    });
+  }
+
+  if (teamLogoInput) {
+    teamLogoInput.addEventListener("change", () => {
+      releaseTeamLogoPreviewObjectUrl();
+      const file = teamLogoInput.files && teamLogoInput.files[0];
+      if (!file) {
+        const team = editingId
+          ? db.teams.find(item => String(item.id) === String(editingId))
+          : null;
+        refreshTeamFormPreviews(team);
+        return;
+      }
+      teamLogoPreviewObjectUrl = URL.createObjectURL(file);
+      updateTeamPreviewImage("logo-preview", "logo-placeholder", teamLogoPreviewObjectUrl);
     });
   }
 
@@ -2431,6 +2456,8 @@ function bindListSection(key, fields, renderItem, filter) {
 
   form.querySelector(`[data-cancel="${key}"]`).addEventListener("click", () => {
     clearPlayerRoleError();
+    releaseTeamLogoPreviewObjectUrl();
+    if (teamLogoInput) teamLogoInput.value = "";
     form.classList.add("hidden");
     listEl.classList.remove("hidden");
     editingId = null;
@@ -2475,6 +2502,8 @@ function bindListSection(key, fields, renderItem, filter) {
       teamBeingEdited = editingId
         ? db.teams.find(team => String(team.id) === String(editingId))
         : null;
+      const logoFile = teamLogoInput && teamLogoInput.files && teamLogoInput.files[0];
+      if (logoFile) data.logo = await fileToDataURL(logoFile);
 
       const selectedTournament = (Array.isArray(db.tournaments) ? db.tournaments : [])
         .find(tournament => normalizedTeamReference(tournament.name) ===
@@ -2623,6 +2652,8 @@ function bindListSection(key, fields, renderItem, filter) {
     renderList(key, renderItem, filter);
     form.classList.add("hidden");
     listEl.classList.remove("hidden");
+    releaseTeamLogoPreviewObjectUrl();
+    if (teamLogoInput) teamLogoInput.value = "";
     editingId = null;
     clearPlayerRoleError();
     if (playerPhotoInput) {
@@ -2668,6 +2699,10 @@ function bindListSection(key, fields, renderItem, filter) {
     } else if (action === "edit") {
       editingId = id;
       clearPlayerRoleError();
+      if (key === "teams") {
+        releaseTeamLogoPreviewObjectUrl();
+        if (teamLogoInput) teamLogoInput.value = "";
+      }
       fields.forEach(f => {
         const input = form.elements[f];
         if (!input) return;
@@ -2695,6 +2730,7 @@ function bindListSection(key, fields, renderItem, filter) {
         setPlayerPhotoPreview(originalPhoto);
       }
       if (key === "teams") {
+        releaseTeamLogoPreviewObjectUrl();
         refreshTeamFormPreviews(item);
       }
       form.scrollIntoView({ behavior: "smooth", block: "nearest" });

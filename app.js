@@ -247,6 +247,12 @@ function liveAuctionEventKey(event) {
 }
 const liveAuctionStatusListeners = new Set();
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+function uniqueRecordId(records) {
+  let id;
+  do { id = uid(); }
+  while ((records || []).some(record => record && String(record.id) === id));
+  return id;
+}
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -429,14 +435,14 @@ function publishLiveAuctionState({ resetRevision = false, ended = false } = {}) 
     String(player.id) === String(db.auction.stagePlayerId));
   const squad = selectedTeam
     ? getTeamSquad(selectedTeam.name).sort((a, b) => {
-        const rank = player => player.captainFor === selectedTeam.name ? 0
-          : player.iconFor === selectedTeam.name ? 1 : 2;
+        const rank = player => playerIsCaptainOf(player, selectedTeam.id) ? 0
+          : playerIsIconOf(player, selectedTeam.id) ? 1 : 2;
         return rank(a) - rank(b);
       }).map(player => ({
         name: player.name,
-        type: player.captainFor === selectedTeam.name ? "Captain"
-          : player.iconFor === selectedTeam.name ? "Icon" : "Player",
-        price: player.captainFor === selectedTeam.name || player.iconFor === selectedTeam.name
+        type: playerIsCaptainOf(player, selectedTeam.id) ? "Captain"
+          : playerIsIconOf(player, selectedTeam.id) ? "Icon" : "Player",
+        price: playerIsCaptainOf(player, selectedTeam.id) || playerIsIconOf(player, selectedTeam.id)
           ? "Nil" : inr(player.soldPrice || 0),
       }))
     : [];
@@ -770,8 +776,242 @@ async function reconcileTournamentRegistrationState(client) {
 }
 
 function getTeamSquad(teamName, data = db) {
+  const team = data && Array.isArray(data.teams)
+    ? data.teams.find(item => item && item.name === teamName)
+    : null;
   return (data && Array.isArray(data.players) ? data.players : [])
-    .filter(player => player && player.soldTo === teamName);
+    .filter(player => player && (
+      player.soldTo === teamName ||
+      (team && playerCaptainTeams(player)
+        .some(captainTeam => String(captainTeam.id) === String(team.id)))
+    ));
+}
+
+function normalizedTeamReference(value) {
+  const reference = String(value == null ? "" : value).trim();
+  return reference === "— None —" ? "" : reference.toLocaleLowerCase();
+}
+
+function isPlaceholderTeam(team) {
+  const name = String(team && team.name || "").trim();
+  return /^(?:team\s+(?:[a-z]|\d+)|default(?:\s+team)?|placeholder(?:\s+team)?|tbd|to be determined)$/i.test(name);
+}
+
+function tournamentKeyForTeam(team) {
+  const reference = team && (team.tournamentId || team.tournament);
+  const tournaments = Array.isArray(db.tournaments) ? db.tournaments : [];
+  if (reference) {
+    const tournament = tournaments.find(item =>
+      String(item.id) === String(reference) ||
+      normalizedTeamReference(item.name) === normalizedTeamReference(reference));
+    if (tournament) return `id:${String(tournament.id)}`;
+    return `name:${normalizedTeamReference(reference)}`;
+  }
+  const primary = db.tournament && (db.tournament.id || db.tournament.name);
+  if (primary) {
+    const tournament = tournaments.find(item =>
+      String(item.id) === String(primary) ||
+      normalizedTeamReference(item.name) === normalizedTeamReference(primary));
+    if (tournament) return `id:${String(tournament.id)}`;
+    return `name:${normalizedTeamReference(primary)}`;
+  }
+  return "default";
+}
+
+function sameTournament(firstTeam, secondTeam) {
+  return !!firstTeam && !!secondTeam &&
+    tournamentKeyForTeam(firstTeam) === tournamentKeyForTeam(secondTeam);
+}
+
+function teamForReference(reference) {
+  if (reference && typeof reference === "object") {
+    reference = reference.id != null ? reference.id : reference.name;
+  }
+  const normalized = normalizedTeamReference(reference);
+  if (!normalized) return null;
+  const teams = Array.isArray(db.teams) ? db.teams : [];
+  const byId = teams.find(team => team &&
+    String(team.id == null ? "" : team.id).trim() === String(reference).trim());
+  if (byId) return byId;
+  const byName = teams.filter(team => team &&
+    normalizedTeamReference(team.name) === normalized);
+  return byName.length === 1 ? byName[0] : null;
+}
+
+function teamSelectionValue(team) {
+  return String(team && team.id != null ? team.id : team && team.name || "");
+}
+
+function sameTeamReference(first, second) {
+  const firstKey = normalizedTeamReference(first);
+  const secondKey = normalizedTeamReference(second);
+  if (!firstKey || !secondKey) return firstKey === secondKey;
+  const firstTeam = teamForReference(first);
+  const secondTeam = teamForReference(second);
+  if (firstTeam && secondTeam) {
+    if (firstTeam.id != null && secondTeam.id != null) {
+      return String(firstTeam.id) === String(secondTeam.id);
+    }
+    return normalizedTeamReference(firstTeam.name) === normalizedTeamReference(secondTeam.name);
+  }
+  return firstKey === secondKey;
+}
+
+function playerCaptainTeams(player) {
+  if (!player) return [];
+  const references = [
+    ...(Array.isArray(player.captainTeamIds) ? player.captainTeamIds : []),
+    player.captainTeamId,
+    player.captainFor,
+  ];
+  const teams = [];
+  references.forEach(reference => {
+    const team = teamForReference(reference);
+    if (team && !teams.some(item => String(item.id) === String(team.id))) teams.push(team);
+  });
+  return teams;
+}
+
+function playerIsCaptainOf(player, teamReference) {
+  const team = teamForReference(teamReference);
+  return !!team && playerCaptainTeams(player)
+    .some(captainTeam => String(captainTeam.id) === String(team.id));
+}
+
+function playerIconTeam(player) {
+  return player ? teamForReference(player.iconTeamId || player.iconFor) : null;
+}
+
+function playerIsIconOf(player, teamReference) {
+  const team = teamForReference(teamReference);
+  const iconTeam = playerIconTeam(player);
+  return !!team && !!iconTeam && String(iconTeam.id) === String(team.id);
+}
+
+function teamCaptainPlayer(team) {
+  return (db.players || []).find(player => playerIsCaptainOf(player, team)) || null;
+}
+
+function teamIconPlayer(team) {
+  return (db.players || []).find(player => playerIsIconOf(player, team)) || null;
+}
+
+function updateTeamPreviewImage(imageId, placeholderId, source) {
+  const image = document.getElementById(imageId);
+  const placeholder = document.getElementById(placeholderId);
+  if (!image || !placeholder) return;
+  if (source) {
+    image.src = source;
+    image.classList.remove("hidden");
+    placeholder.classList.add("hidden");
+  } else {
+    image.removeAttribute("src");
+    image.classList.add("hidden");
+    placeholder.classList.remove("hidden");
+  }
+}
+
+function refreshTeamFormPreviews(team) {
+  const currentTeam = team && (db.teams || []).find(item =>
+    String(item.id) === String(team.id));
+  const captain = currentTeam ? teamCaptainPlayer(currentTeam) : null;
+  const iconPlayer = currentTeam ? teamIconPlayer(currentTeam) : null;
+  const ownerName = document.getElementById("team-owner-display");
+  const iconName = document.getElementById("team-icon-player-display");
+  if (ownerName) ownerName.textContent = captain ? captain.name || "Not Assigned" : "Not Assigned";
+  if (iconName) iconName.textContent = iconPlayer ? iconPlayer.name || "Not Assigned" : "Not Assigned";
+  updateTeamPreviewImage("logo-preview", "logo-placeholder", currentTeam && currentTeam.logo);
+  updateTeamPreviewImage("owner-photo-preview", "owner-photo-placeholder", captain && captain.photo);
+  updateTeamPreviewImage("icon-player-photo-preview", "icon-player-photo-placeholder",
+    iconPlayer && iconPlayer.photo);
+}
+
+function setPlayerIconTeam(player, team) {
+  if (!player) return;
+  player.iconTeamId = team ? String(team.id) : "";
+  player.iconFor = team ? String(team.name || "") : "";
+}
+
+function setPlayerTeam(player, team) {
+  const teamId = team ? String(team.id) : "";
+  const teamName = team ? String(team.name || "") : "";
+  player.teamId = teamId;
+  player.team = teamName;
+  player.soldTo = teamName;
+}
+
+function setPlayerCaptainTeam(player, team, makePrimary = true) {
+  if (!player || !team) return;
+  const captainTeams = playerCaptainTeams(player);
+  if (!captainTeams.some(item => String(item.id) === String(team.id))) {
+    captainTeams.push(team);
+  }
+  player.captainTeamIds = captainTeams.map(item => String(item.id));
+  const primary = makePrimary
+    ? team
+    : teamForReference(player.captainTeamId || player.captainFor) || team;
+  player.captainTeamId = String(primary.id);
+  player.captainFor = primary.name;
+}
+
+function removePlayerCaptainTeam(player, team) {
+  if (!player || !team) return;
+  const captainTeams = playerCaptainTeams(player)
+    .filter(item => String(item.id) !== String(team.id));
+  player.captainTeamIds = captainTeams.map(item => String(item.id));
+  const primary = captainTeams[captainTeams.length - 1] || null;
+  player.captainTeamId = primary ? String(primary.id) : "";
+  player.captainFor = primary ? primary.name : "";
+}
+
+function syncCaptainToTeam(player, team) {
+  if (!player || !team) return;
+  const previousOwner = db.players.find(candidate =>
+    String(candidate.id) === String(team.ownerPlayerId || ""));
+  const previousOwnerMatches = String(team.owner || "").trim()
+    ? db.players.filter(candidate => samePlayerName(candidate.name, team.owner))
+    : [];
+  const previousCaptain = previousOwner ||
+    (previousOwnerMatches.length === 1 ? previousOwnerMatches[0] : null) ||
+    db.players.find(candidate => candidate !== player && playerIsCaptainOf(candidate, team));
+  if (previousCaptain && previousCaptain !== player) {
+    removePlayerCaptainTeam(previousCaptain, team);
+  }
+  db.players.forEach(candidate => {
+    if (candidate !== player && playerIsCaptainOf(candidate, team)) {
+      removePlayerCaptainTeam(candidate, team);
+    }
+  });
+  setPlayerCaptainTeam(player, team);
+  setPlayerTeam(player, team);
+  player.basePrice = 0;
+  team.owner = String(player.name || "").trim();
+  team.ownerPlayerId = String(player.id);
+  team.ownerPhoto = player.photo || "";
+}
+
+function clearCaptainFromTeam(player, team) {
+  if (!player || !team) return;
+  const ownsTeam = String(team.ownerPlayerId || "") === String(player.id) ||
+    samePlayerName(team.owner, player.name);
+  removePlayerCaptainTeam(player, team);
+  if (!ownsTeam) return;
+  const replacement = db.players.find(candidate =>
+    candidate !== player && playerIsCaptainOf(candidate, team));
+  team.owner = replacement ? String(replacement.name || "").trim() : "";
+  team.ownerPlayerId = replacement ? String(replacement.id) : "";
+  team.ownerPhoto = replacement ? replacement.photo || "" : "";
+}
+
+function samePlayerName(first, second) {
+  const firstName = String(first == null ? "" : first).trim().toLocaleLowerCase();
+  const secondName = String(second == null ? "" : second).trim().toLocaleLowerCase();
+  return !!firstName && firstName === secondName;
+}
+
+function duplicatePlayerName(name, excludedPlayer) {
+  return db.players.find(player => player && player !== excludedPlayer &&
+    samePlayerName(player.name, name)) || null;
 }
 
 function assignPlayerToTeam(playerId, teamName) {
@@ -783,10 +1023,9 @@ function assignPlayerToTeam(playerId, teamName) {
       .filter(id => id !== playerId);
   });
 
-  const assignedTeam = teamName === "— None —" ? "" : (teamName || "");
-  player.soldTo = assignedTeam;
-  player.team = assignedTeam;
-  if (!assignedTeam) {
+  const team = teamForReference(teamName);
+  setPlayerTeam(player, team);
+  if (!team) {
     player.soldPrice = 0;
     player.auctionBought = false;
     db.auction.soldPlayers = (db.auction.soldPlayers || []).filter(id => id !== playerId);
@@ -794,14 +1033,17 @@ function assignPlayerToTeam(playerId, teamName) {
     return player;
   }
 
-  const team = (db.teams || []).find(item => item.name === assignedTeam);
-  if (team) team.players.push(playerId);
+  if (!Array.isArray(team.players)) team.players = [];
+  if (!team.players.includes(playerId)) team.players.push(playerId);
   db.auction.unsoldPlayers = (db.auction.unsoldPlayers || []).filter(id => id !== playerId);
   return player;
 }
 
 function createPlayerRecord(data) {
-  const player = { id: uid(), ...data };
+  if (duplicatePlayerName(data.name)) {
+    throw new Error(`A player named ${String(data.name || "").trim()} already exists.`);
+  }
+  const player = { id: uniqueRecordId(db.players), ...data };
   db.players.push(player);
   assignPlayerToTeam(player.id, data.team || "— None —");
   return player;
@@ -822,18 +1064,95 @@ function normalizePlayerTeams() {
     db.auction = structuredClone(defaultDB.auction);
     changed = true;
   }
+  if (!Array.isArray(db.auction.soldPlayers)) {
+    db.auction.soldPlayers = [];
+    changed = true;
+  }
+  if (!Array.isArray(db.auction.unsoldPlayers)) {
+    db.auction.unsoldPlayers = [];
+    changed = true;
+  }
+
+  const originalTeamCount = db.teams.length;
+  db.teams = db.teams.filter(team => team && typeof team === "object" && !isPlaceholderTeam(team));
+  if (db.teams.length !== originalTeamCount) changed = true;
+  const originalPlayerCount = db.players.length;
+  db.players = db.players.filter(player => player && typeof player === "object");
+  if (db.players.length !== originalPlayerCount) changed = true;
+
+  const ensureUniqueIds = records => {
+    const used = new Set();
+    records.forEach(record => {
+      if (!record || typeof record !== "object") return;
+      let id = String(record.id == null ? "" : record.id).trim();
+      if (!id || used.has(id)) {
+        do { id = uid(); } while (used.has(id));
+        record.id = id;
+        changed = true;
+      } else if (record.id !== id) {
+        record.id = id;
+        changed = true;
+      }
+      used.add(id);
+    });
+  };
+  ensureUniqueIds(db.teams);
+  ensureUniqueIds(db.players);
 
   db.players.forEach(player => {
-    const assignedTeam = player.soldTo || player.team || "";
-    if (player.soldTo !== assignedTeam || player.team !== assignedTeam) {
-      player.soldTo = assignedTeam;
-      player.team = assignedTeam;
+    if (!player || typeof player !== "object") return;
+    const previous = JSON.stringify(player);
+    const assignedTeam = teamForReference(player.teamId) ||
+      teamForReference(player.soldTo) || teamForReference(player.team);
+    if (assignedTeam) {
+      setPlayerTeam(player, assignedTeam);
+    } else {
+      player.teamId = "";
+      player.team = "";
+      player.soldTo = "";
+    }
+
+    const captainTeams = [];
+    [
+      ...(Array.isArray(player.captainTeamIds) ? player.captainTeamIds : []),
+      player.captainTeamId,
+      player.captainFor,
+    ].forEach(reference => {
+      const team = teamForReference(reference);
+      if (team && !captainTeams.some(item => String(item.id) === String(team.id))) {
+        captainTeams.push(team);
+      }
+    });
+    const primaryCaptain = teamForReference(player.captainTeamId) ||
+      teamForReference(player.captainFor) || captainTeams[captainTeams.length - 1] || null;
+    if (primaryCaptain && !captainTeams.some(item => String(item.id) === String(primaryCaptain.id))) {
+      captainTeams.push(primaryCaptain);
+    }
+    player.captainTeamIds = captainTeams.map(team => String(team.id));
+    player.captainTeamId = primaryCaptain ? String(primaryCaptain.id) : "";
+    player.captainFor = primaryCaptain ? primaryCaptain.name : "";
+
+    const iconTeam = teamForReference(player.iconTeamId) || teamForReference(player.iconFor);
+    player.iconTeamId = iconTeam ? String(iconTeam.id) : "";
+    player.iconFor = iconTeam ? iconTeam.name : "";
+
+    if (JSON.stringify(player) !== previous) {
       changedPlayerIds.add(player.id);
       changed = true;
     }
   });
 
   db.teams.forEach(team => {
+    if (!team || typeof team !== "object") return;
+    const previous = JSON.stringify(team);
+    const teamTournament = (Array.isArray(db.tournaments) ? db.tournaments : [])
+      .find(tournament => String(tournament.id) ===
+        String(team.tournamentId || team.tournament || "") ||
+        normalizedTeamReference(tournament.name) ===
+        normalizedTeamReference(team.tournament));
+    if (teamTournament && String(team.tournamentId || "") !== String(teamTournament.id)) {
+      team.tournamentId = String(teamTournament.id);
+    }
     const expectedIds = [...new Set(getTeamSquad(team.name).map(player => player.id))];
     const currentIds = Array.isArray(team.players) ? team.players : [];
     const currentCounts = new Map();
@@ -848,16 +1167,95 @@ function normalizePlayerTeams() {
       team.players = expectedIds;
       changed = true;
     }
+    if (JSON.stringify(team) !== previous) changed = true;
+  });
+
+  const captainByTournament = new Map();
+  const tournamentsByPlayer = new Map();
+  db.players.forEach(player => {
+    const accepted = [];
+    playerCaptainTeams(player).forEach(team => {
+      const tournamentKey = tournamentKeyForTeam(team);
+      const playerKey = `${player.id}:${tournamentKey}`;
+      const teamKey = `${tournamentKey}:${team.id}`;
+      if (tournamentsByPlayer.has(playerKey) || captainByTournament.has(teamKey)) {
+        changed = true;
+        changedPlayerIds.add(player.id);
+        return;
+      }
+      accepted.push(team);
+      tournamentsByPlayer.set(playerKey, team);
+      captainByTournament.set(teamKey, player);
+    });
+    if (accepted.length !== playerCaptainTeams(player).length) {
+      player.captainTeamIds = accepted.map(team => String(team.id));
+      const primary = accepted[accepted.length - 1] || null;
+      player.captainTeamId = primary ? String(primary.id) : "";
+      player.captainFor = primary ? primary.name : "";
+    }
+  });
+
+  const iconByTeam = new Map();
+  db.players.forEach(player => {
+    const iconTeam = playerIconTeam(player);
+    if (!iconTeam) return;
+    const key = String(iconTeam.id);
+    if (iconByTeam.has(key)) {
+      setPlayerIconTeam(player, null);
+      changedPlayerIds.add(player.id);
+      changed = true;
+      return;
+    }
+    iconByTeam.set(key, player);
+  });
+
+  db.teams.forEach(team => {
+    const captain = db.players.find(player => playerIsCaptainOf(player, team));
+    const iconPlayer = db.players.find(player => playerIsIconOf(player, team));
+    const previous = JSON.stringify([
+      team.owner, team.ownerPlayerId, team.ownerPhoto,
+      team.iconPlayerId, team.iconPlayer, team.iconPlayerPhoto,
+    ]);
+    if (captain) {
+      team.owner = String(captain.name || "").trim();
+      team.ownerPlayerId = String(captain.id);
+      team.ownerPhoto = captain.photo || "";
+    } else {
+      team.owner = "";
+      team.ownerPlayerId = "";
+      team.ownerPhoto = "";
+    }
+    if (iconPlayer) {
+      team.iconPlayerId = String(iconPlayer.id);
+      team.iconPlayer = String(iconPlayer.name || "").trim();
+      team.iconPlayerPhoto = iconPlayer.photo || "";
+    } else {
+      team.iconPlayerId = "";
+      team.iconPlayer = "";
+      team.iconPlayerPhoto = "";
+    }
+    if (JSON.stringify([
+      team.owner, team.ownerPlayerId, team.ownerPhoto,
+      team.iconPlayerId, team.iconPlayer, team.iconPlayerPhoto,
+    ]) !== previous) changed = true;
+  });
+  db.teams.forEach(team => {
+    const expectedIds = [...new Set(getTeamSquad(team.name).map(player => player.id))];
+    if (JSON.stringify(team.players || []) !== JSON.stringify(expectedIds)) {
+      team.players = expectedIds;
+      changed = true;
+    }
   });
 
   if (changed) {
     const changedPlayers = Array.from(changedPlayerIds).map(id => {
-      const player = db.players.find(item => item.id === id);
+      const player = db.players.find(item => item && item.id === id);
       return player ? `${player.name || "Unnamed player"} (${id})` : id;
     });
     console.info("Player team cleanup updated:", changedPlayers);
     saveDB(db);
   }
+  return changed;
 }
 
 function confirmPlayerMove(name, currentTeam, newTeam) {
@@ -880,6 +1278,32 @@ function confirmPlayerMove(name, currentTeam, newTeam) {
   return new Promise(resolve => {
     dialog.addEventListener("close", () => {
       resolve(dialog.returnValue === "move");
+      dialog.remove();
+    }, { once: true });
+    dialog.showModal();
+  });
+}
+
+function confirmSlotSwap(slot, teamName) {
+  const message = `Slot ${slot} is already used by ${teamName}`;
+  const dialog = document.createElement("dialog");
+  dialog.className = "player-move-dialog";
+  dialog.innerHTML = `
+    <form method="dialog">
+      <p>${esc(message)}</p>
+      <div class="form-actions">
+        <button class="btn btn-cancel" value="cancel">Cancel</button>
+        <button class="btn btn-primary" value="swap">Swap</button>
+      </div>
+    </form>`;
+  document.body.appendChild(dialog);
+  if (typeof dialog.showModal !== "function") {
+    dialog.remove();
+    return Promise.resolve(window.confirm(`${message}. Swap slots?`));
+  }
+  return new Promise(resolve => {
+    dialog.addEventListener("close", () => {
+      resolve(dialog.returnValue === "swap");
       dialog.remove();
     }, { once: true });
     dialog.showModal();
@@ -1803,7 +2227,17 @@ function renderList(key, renderItem, filter) {
   const list = document.getElementById(`${key}-list`);
   if (!list) return;
   list.innerHTML = "";
-  const items = filter ? db[key].filter(filter) : db[key];
+  const sourceItems = filter ? db[key].filter(filter) : db[key];
+  const items = key === "players"
+    ? sourceItems.map((item, index) => ({
+        item,
+        index,
+        priority: playerCaptainTeams(item).length ? 0 : playerIconTeam(item) ? 1 : 2,
+      }))
+      .sort((first, second) =>
+        first.priority - second.priority || first.index - second.index)
+      .map(entry => entry.item)
+    : sourceItems;
   if (!items.length) {
     list.innerHTML = `<div class="empty-state">Nothing added yet — click "+ Add" to get started.</div>`;
     return;
@@ -1815,10 +2249,12 @@ function renderList(key, renderItem, filter) {
 const expandedTeamIds = new Set();
 
 function toggleTeamSquad(target, list) {
-  if (target.closest("button, a, select, input")) return;
-  const header = target.closest(".team-squad-toggle");
-  if (!header || !list.contains(header)) return;
-  const card = header.closest(".item.has-squad");
+  if (!(target instanceof Element) ||
+      target.closest("button, a, select, input, textarea, .team-logo-clickable, .team-logo-sm")) return;
+  const selection = window.getSelection();
+  if (selection && selection.toString()) return;
+  const card = target.closest(".item.has-squad");
+  if (!card || !list.contains(card)) return;
   const squad = card?.querySelector(".team-squad");
   if (!card || !squad) return;
 
@@ -1828,8 +2264,8 @@ function toggleTeamSquad(target, list) {
   else expandedTeamIds.delete(teamId);
   card.classList.toggle("expanded", isOpen);
   squad.classList.toggle("hidden", !isOpen);
-  header.setAttribute("aria-expanded", String(isOpen));
-  const hint = header.querySelector(".squad-hint");
+  card.setAttribute("aria-expanded", String(isOpen));
+  const hint = card.querySelector(".squad-hint");
   if (hint) hint.textContent = isOpen ? "▲ squad" : "▼ squad";
 }
 
@@ -1840,9 +2276,10 @@ function bindTeamSquadInteractions() {
   list.addEventListener("click", event => toggleTeamSquad(event.target, list));
   list.addEventListener("keydown", event => {
     if (event.key !== "Enter" && event.key !== " " && event.key !== "Spacebar") return;
-    if (!event.target.closest(".team-squad-toggle")) return;
+    const card = event.target instanceof Element ? event.target.closest(".item.has-squad") : null;
+    if (!card || event.target !== card || !list.contains(card)) return;
     event.preventDefault();
-    toggleTeamSquad(event.target, list);
+    toggleTeamSquad(card, list);
   });
 }
 
@@ -1875,9 +2312,25 @@ function bindListSection(key, fields, renderItem, filter) {
   const playerPhotoPreview = key === "players" ? form.querySelector("#photo-preview") : null;
   const playerPhotoPlaceholder = key === "players" ? form.querySelector("#photo-placeholder") : null;
   const playerPhotoRemove = key === "players" ? form.querySelector("#photo-remove") : null;
+  const playerRoleError = key === "players" ? form.querySelector("#player-role-error") : null;
   let photoRemoved = false;
   let originalPhoto = "";
   let previewObjectUrl = null;
+
+  function clearPlayerRoleError() {
+    if (!playerRoleError) return;
+    playerRoleError.textContent = "";
+    playerRoleError.classList.add("hidden");
+  }
+
+  function showPlayerRoleError(message) {
+    if (!playerRoleError) {
+      showToast(message);
+      return;
+    }
+    playerRoleError.textContent = message;
+    playerRoleError.classList.remove("hidden");
+  }
 
   function releasePreviewObjectUrl() {
     if (!previewObjectUrl) return;
@@ -1902,6 +2355,7 @@ function bindListSection(key, fields, renderItem, filter) {
 
   addBtn.addEventListener("click", () => {
     editingId = null;
+    clearPlayerRoleError();
     form.reset();
     photoRemoved = false;
     originalPhoto = "";
@@ -1911,6 +2365,7 @@ function bindListSection(key, fields, renderItem, filter) {
     listEl.classList.add("hidden");
     form.classList.remove("hidden");
     if (key === "players") refreshPlayerRoleSelects(null);
+    if (key === "teams") refreshTeamFormPreviews(null);
   });
 
   if (playerPhotoInput) {
@@ -1962,7 +2417,20 @@ function bindListSection(key, fields, renderItem, filter) {
     syncRoleBtns();
   }
 
+  if (key === "players") {
+    form.querySelectorAll('select[name="team"], select[name="iconFor"], select[name="captainFor"]')
+      .forEach(select => select.addEventListener("change", clearPlayerRoleError));
+    form.elements.captainFor?.addEventListener("change", () => {
+      const selectedTeam = teamForReference(form.elements.captainFor.value);
+      if (!selectedTeam) return;
+      form.elements.team.value = teamSelectionValue(selectedTeam);
+      if (form.elements.basePrice) form.elements.basePrice.value = "0";
+    });
+    form.elements.name?.addEventListener("input", clearPlayerRoleError);
+  }
+
   form.querySelector(`[data-cancel="${key}"]`).addEventListener("click", () => {
+    clearPlayerRoleError();
     form.classList.add("hidden");
     listEl.classList.remove("hidden");
     editingId = null;
@@ -1977,8 +2445,11 @@ function bindListSection(key, fields, renderItem, filter) {
 
   form.addEventListener("submit", async e => {
     e.preventDefault();
+    if (key === "players") clearPlayerRoleError();
     const fd = new FormData(form);
     const data = {};
+    let teamBeingEdited = null;
+    let playerRoleStateBeforeSave = null;
     fields.forEach(f => {
       data[f] = ["basePrice", "budget", "purse"].includes(f)
         ? Number(fd.get(f)) || 0
@@ -1999,18 +2470,32 @@ function bindListSection(key, fields, renderItem, filter) {
       }
     }
 
-    // Team logo + captain photo uploads (teams only)
+    // Team roles and photos are derived from player records; the team form only edits team metadata.
     if (key === "teams") {
-      const logoFile = form.elements.logo && form.elements.logo.files[0];
-      const capFile = form.elements.ownerPhoto && form.elements.ownerPhoto.files[0];
-      const iconFile = form.elements.iconPlayerPhoto && form.elements.iconPlayerPhoto.files[0];
-      const existing = editingId ? db.teams.find(t => t.id === editingId) : null;
-      if (logoFile) data.logo = await fileToDataURL(logoFile);
-      else if (existing && existing.logo) data.logo = existing.logo;
-      if (capFile) data.ownerPhoto = await fileToDataURL(capFile);
-      else if (existing && existing.ownerPhoto) data.ownerPhoto = existing.ownerPhoto;
-      if (iconFile) data.iconPlayerPhoto = await fileToDataURL(iconFile);
-      else if (existing && existing.iconPlayerPhoto) data.iconPlayerPhoto = existing.iconPlayerPhoto;
+      teamBeingEdited = editingId
+        ? db.teams.find(team => String(team.id) === String(editingId))
+        : null;
+
+      const selectedTournament = (Array.isArray(db.tournaments) ? db.tournaments : [])
+        .find(tournament => normalizedTeamReference(tournament.name) ===
+          normalizedTeamReference(data.tournament));
+      data.tournamentId = selectedTournament
+        ? String(selectedTournament.id)
+        : teamBeingEdited &&
+          normalizedTeamReference(teamBeingEdited.tournament) === normalizedTeamReference(data.tournament)
+          ? String(teamBeingEdited.tournamentId || "")
+          : "";
+
+      const occupyingTeam = data.slot
+        ? db.teams.find(team => String(team.id) !== String(editingId) && team.slot === data.slot)
+        : null;
+      if (occupyingTeam && !await confirmSlotSwap(data.slot, occupyingTeam.name || "Unnamed team")) return;
+      if (occupyingTeam) occupyingTeam.slot = teamBeingEdited?.slot || "";
+      if (teamBeingEdited && teamBeingEdited.slot !== data.slot) {
+        showToast("Changing slots only affects fixtures that are not yet added.");
+      } else if (occupyingTeam) {
+        showToast("Changing slots only affects fixtures that are not yet added.");
+      }
     }
 
     if (key === "notes") {
@@ -2018,42 +2503,67 @@ function bindListSection(key, fields, renderItem, filter) {
       data.updatedAt = Date.now();
     }
 
-    // Icon / Captain uniqueness: one per team
+    // Validate team roles against current, ID-backed team records.
     if (key === "players") {
-      const existingPlayer = editingId
-        ? db.players.find(player => player.id === editingId)
+      const players = Array.isArray(db.players) ? db.players.filter(Boolean) : [];
+      const existingPlayer = editingId != null
+        ? players.find(player => String(player.id) === String(editingId))
         : null;
-      const currentTeam = existingPlayer
-        ? (existingPlayer.soldTo || existingPlayer.team || "")
-        : "";
-      const newTeam = data.team || "";
-      if (existingPlayer && currentTeam !== newTeam &&
-          (existingPlayer.captainFor || existingPlayer.iconFor)) {
-        showToast("Change the captain/icon on the Teams page first.");
+      playerRoleStateBeforeSave = existingPlayer ? {
+        captainTeamIds: playerCaptainTeams(existingPlayer).map(team => String(team.id)),
+        primaryCaptainId: String(existingPlayer.captainTeamId ||
+          (teamForReference(existingPlayer.captainFor) || {}).id || ""),
+      } : { captainTeamIds: [], primaryCaptainId: "" };
+      const duplicatePlayer = duplicatePlayerName(data.name, existingPlayer);
+      if (duplicatePlayer &&
+          !(existingPlayer && samePlayerName(existingPlayer.name, data.name))) {
+        showPlayerRoleError(`A player named ${duplicatePlayer.name} already exists. Edit that player instead.`);
         return;
+      }
+
+      const associatedTeam = teamForReference(data.team);
+      const selectedIconTeam = teamForReference(data.iconFor);
+      const selectedCaptainTeam = teamForReference(data.captainFor);
+      data.team = associatedTeam ? associatedTeam.name : "";
+      data.teamId = associatedTeam ? String(associatedTeam.id) : "";
+      data.iconFor = selectedIconTeam ? selectedIconTeam.name : "";
+      data.iconTeamId = selectedIconTeam ? String(selectedIconTeam.id) : "";
+      data.captainFor = selectedCaptainTeam ? selectedCaptainTeam.name : "";
+      data.captainTeamId = selectedCaptainTeam ? String(selectedCaptainTeam.id) : "";
+
+      if (selectedCaptainTeam) {
+        data.team = selectedCaptainTeam.name;
+        data.teamId = String(selectedCaptainTeam.id);
+        data.basePrice = 0;
       }
 
       // Associated Team is mandatory when any special role is assigned
       if ((data.iconFor || data.captainFor) && !data.team) {
-        showToast("Associated Team is required when Icon / Captain is set");
+        showPlayerRoleError("Associated Team is required when Icon / Captain is set");
         return;
       }
-      if ((data.iconFor && data.iconFor !== data.team) ||
-          (data.captainFor && data.captainFor !== data.team)) {
-        showToast("A player must belong to the same team they represent as captain or icon.");
+      if ((selectedIconTeam && !sameTeamReference(selectedIconTeam.id, data.teamId)) ||
+          (selectedCaptainTeam && !sameTeamReference(selectedCaptainTeam.id, data.teamId))) {
+        showPlayerRoleError("A player must belong to the same team they represent as captain or icon.");
         return;
       }
-      const iconTeam = data.iconFor || "", capTeam = data.captainFor || "";
-      if (iconTeam) {
-        const ex = db.players.find(p => p.id !== editingId && p.iconFor === iconTeam);
-        if (ex) { showToast(`${iconTeam} already has an icon player (${ex.name})`); return; }
+      if (selectedIconTeam) {
+        const flaggedIcon = players.find(player => player !== existingPlayer &&
+          (player.iconTeamId || player.iconFor) &&
+          sameTeamReference(player.iconTeamId || player.iconFor, selectedIconTeam.id));
+        if (flaggedIcon) {
+          showPlayerRoleError(`${selectedIconTeam.name} already has ${flaggedIcon.name} as icon player`);
+          return;
+        }
       }
-      if (capTeam) {
-        const ex = db.players.find(p => p.id !== editingId && p.captainFor === capTeam);
-        if (ex) { showToast(`${capTeam} already has a captain/owner (${ex.name})`); return; }
-      }
-      if (existingPlayer && currentTeam && newTeam && currentTeam !== newTeam &&
-          !await confirmPlayerMove(data.name || existingPlayer.name, currentTeam, newTeam)) {
+
+      const currentTeam = existingPlayer
+        ? teamForReference(existingPlayer.teamId || existingPlayer.soldTo || existingPlayer.team)
+        : null;
+      const newTeam = teamForReference(data.teamId);
+      if (existingPlayer && !selectedCaptainTeam && currentTeam && newTeam &&
+          String(currentTeam.id) !== String(newTeam.id) &&
+          !await confirmPlayerMove(data.name || existingPlayer.name, currentTeam.name, newTeam.name)) {
         return;
       }
     }
@@ -2068,19 +2578,53 @@ function bindListSection(key, fields, renderItem, filter) {
     } else if (key === "players") {
       savedItem = createPlayerRecord(data);
     } else {
-      savedItem = { id: uid(), ...data };
+      savedItem = { id: key === "teams" ? uniqueRecordId(db.teams) : uid(), ...data };
       db[key].push(savedItem);
     }
 
-    // Keep edited player assignments and team rosters in sync.
-    if (key === "players" && savedItem && editingId) {
-      assignPlayerToTeam(savedItem.id, data.team || "— None —");
+    // Keep team and player captain records synchronized by their stable IDs.
+    if (key === "players" && savedItem) {
+      const previousCaptainTeams = (playerRoleStateBeforeSave.captainTeamIds || [])
+        .map(teamForReference).filter(Boolean);
+      const previousPrimaryCaptain = teamForReference(
+        playerRoleStateBeforeSave.primaryCaptainId
+      );
+      if (editingId) assignPlayerToTeam(savedItem.id, data.teamId || data.team || "— None —");
+
+      const selectedCaptainTeam = teamForReference(data.captainTeamId || data.captainFor);
+      let captainTeams = previousCaptainTeams;
+      if (selectedCaptainTeam) {
+        captainTeams = captainTeams.filter(team =>
+          !sameTournament(team, selectedCaptainTeam) ||
+          String(team.id) === String(selectedCaptainTeam.id));
+        if (!captainTeams.some(team => String(team.id) === String(selectedCaptainTeam.id))) {
+          captainTeams.push(selectedCaptainTeam);
+        }
+      } else if (previousPrimaryCaptain) {
+        captainTeams = captainTeams.filter(team =>
+          String(team.id) !== String(previousPrimaryCaptain.id));
+      }
+      savedItem.captainTeamIds = captainTeams.map(team => String(team.id));
+      const primaryCaptain = selectedCaptainTeam || captainTeams[captainTeams.length - 1] || null;
+      savedItem.captainTeamId = primaryCaptain ? String(primaryCaptain.id) : "";
+      savedItem.captainFor = primaryCaptain ? primaryCaptain.name : "";
+
+      previousCaptainTeams.forEach(previousTeam => {
+        if (!captainTeams.some(team => String(team.id) === String(previousTeam.id))) {
+          clearCaptainFromTeam(savedItem, previousTeam);
+        }
+      });
+      if (selectedCaptainTeam) syncCaptainToTeam(savedItem, selectedCaptainTeam);
+
+      setPlayerIconTeam(savedItem, teamForReference(data.iconTeamId || data.iconFor));
     }
+    if (key === "teams" || key === "players") normalizePlayerTeams();
     saveDB(db);
     renderList(key, renderItem, filter);
     form.classList.add("hidden");
     listEl.classList.remove("hidden");
     editingId = null;
+    clearPlayerRoleError();
     if (playerPhotoInput) {
       playerPhotoInput.value = "";
       photoRemoved = false;
@@ -2096,20 +2640,47 @@ function bindListSection(key, fields, renderItem, filter) {
     if (!btn) return;
     const id = btn.dataset.id;
     const action = btn.dataset.action;
-    const item = db[key].find(i => i.id === id);
+    const item = db[key].find(i => String(i.id) === String(id));
     if (!item) return;
 
     if (action === "delete") {
       if (confirm(`Delete "${item.name || item.title}"?`)) {
-        db[key] = db[key].filter(i => i.id !== id);
+        if (key === "teams") {
+          db.players.forEach(player => {
+            if (playerIsCaptainOf(player, item)) removePlayerCaptainTeam(player, item);
+            if (sameTeamReference(player.teamId || player.soldTo || player.team, item.id)) {
+              setPlayerTeam(player, null);
+            }
+          });
+        } else if (key === "players") {
+          db.teams.forEach(team => {
+            if (String(team.ownerPlayerId || "") === String(item.id)) {
+              team.ownerPlayerId = "";
+              if (samePlayerName(team.owner, item.name)) team.owner = "";
+            }
+          });
+        }
+        db[key] = db[key].filter(i => String(i.id) !== String(id));
+        if (key === "teams" || key === "players") normalizePlayerTeams();
         saveDB(db);
         renderList(key, renderItem, filter);
       }
     } else if (action === "edit") {
       editingId = id;
+      clearPlayerRoleError();
       fields.forEach(f => {
         const input = form.elements[f];
-        if (input) input.value = item[f] ?? "";
+        if (!input) return;
+        if (key === "players" && f === "team") {
+          const assignedTeam = teamForReference(item.teamId || item.team || item.soldTo);
+          input.value = assignedTeam ? teamSelectionValue(assignedTeam) : "";
+        } else if (key === "players" && f === "captainFor") {
+          input.value = item.captainTeamId || item.captainFor || "";
+        } else if (key === "players" && f === "iconFor") {
+          input.value = item.iconTeamId || item.iconFor || "";
+        } else {
+          input.value = item[f] ?? "";
+        }
       });
       form.querySelectorAll("select").forEach(s => s.dispatchEvent(new Event("change")));
       listEl.classList.add("hidden");
@@ -2123,15 +2694,8 @@ function bindListSection(key, fields, renderItem, filter) {
         releasePreviewObjectUrl();
         setPlayerPhotoPreview(originalPhoto);
       }
-      // Show existing logo/captain previews when editing a team
       if (key === "teams") {
-        [["logo-preview", item.logo], ["owner-photo-preview", item.ownerPhoto], ["icon-player-photo-preview", item.iconPlayerPhoto]].forEach(([id, src]) => {
-          const el = document.getElementById(id);
-          if (el) {
-            if (src) { el.src = src; el.classList.remove("hidden"); }
-            else { el.removeAttribute("src"); el.classList.add("hidden"); }
-          }
-        });
+        refreshTeamFormPreviews(item);
       }
       form.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
@@ -2144,37 +2708,47 @@ function teamItem(team) {
   const t = team && typeof team === "object" ? team : {};
   const teamName = String(t.name || "");
   const teamId = String(t.id ?? "");
+  const captainPlayer = teamCaptainPlayer(t);
+  const iconPlayer = teamIconPlayer(t);
   const isExpanded = expandedTeamIds.has(teamId);
   const el = document.createElement("div");
   el.className = `item has-squad${isExpanded ? " expanded" : ""}`;
   el.setAttribute("data-team-id", teamId);
+  el.setAttribute("role", "button");
+  el.setAttribute("tabindex", "0");
+  el.setAttribute("aria-expanded", String(isExpanded));
+  el.setAttribute("aria-label", `Toggle ${teamName} squad`);
 
   const subs = [];
-  if (t.owner) subs.push(`Owner / Captain: ${esc(t.owner)}`);
+  subs.push(`Owner / Captain: ${esc(captainPlayer ? captainPlayer.name : "Not Assigned")}`);
   if (t.email && session.role === "admin") subs.push(`✉️ ${esc(t.email)}`);
   if (t.tournament) subs.push(`🏆 ${esc(t.tournament)}`);
   if (t.auction) subs.push(`🔨 ${esc(t.auction)}`);
   if (t.budget) subs.push(`Budget ₹${Number(t.budget).toLocaleString("en-IN")}`);
   if (t.purse) subs.push(`Purse ₹${Number(t.purse).toLocaleString("en-IN")}`);
   if (t.status) subs.push(esc(t.status));
-  if (t.iconPlayer) subs.push(`Icon: ${esc(t.iconPlayer)}`);
+  subs.push(`Icon: ${esc(iconPlayer ? iconPlayer.name : "Not Assigned")}`);
 
   const squadPlayers = appStateSnapshotLoading ? [] : getTeamSquad(teamName);
-  const squadRank = p => p.captainFor === teamName ? 0 : p.iconFor === teamName ? 1 : 2;
+  const squadRank = p => playerIsCaptainOf(p, t.id) ? 0 : playerIsIconOf(p, t.id) ? 1 : 2;
   squadPlayers.sort((a, b) => {
     const ra = squadRank(a), rb = squadRank(b);
     return ra - rb;
   });
 
   if (!appStateSnapshotLoading && squadPlayers.length) subs.push(`Squad: ${squadPlayers.length}`);
+  const initials = teamName.trim().split(/\s+/).slice(0, 2).map(part => part[0] || "").join("").toUpperCase();
+  const teamLogo = t.logo
+    ? `<img class="team-logo team-logo-clickable" src="${esc(t.logo)}" alt="${esc(teamName)} logo" aria-label="Enlarge ${esc(teamName)} logo" role="button" tabindex="0" data-logo-caption="${esc(teamName)}" />`
+    : `<div class="team-logo team-logo-empty" aria-hidden="true">${esc(initials || "?")}</div>`;
 
   const squadHtml = appStateSnapshotLoading
     ? `<div class="squad-empty" role="status">Loading squad...</div>`
     : squadPlayers.length
     ? squadPlayers.map((p, index) => {
         const tags = [
-          p.captainFor === teamName && `<span class="role-tag role-captain" title="Captain: ${esc(p.captainFor)}">C</span>`,
-          p.iconFor === teamName && `<span class="role-tag role-icon" title="Icon: ${esc(p.iconFor)}">I</span>`,
+          playerIsCaptainOf(p, t.id) && `<span class="role-tag role-captain" title="Captain: ${esc(teamName)}">C</span>`,
+          playerIsIconOf(p, t.id) && `<span class="role-tag role-icon" title="Icon: ${esc(teamName)}">I</span>`,
         ].filter(Boolean).join("");
         const priceVal = Number(p.soldPrice) || 0;
         return `
@@ -2192,13 +2766,17 @@ function teamItem(team) {
 
   el.innerHTML = `
     <div class="item-main">
-      <div class="item-title team-squad-toggle" role="button" tabindex="0"
-        aria-expanded="${isExpanded}" aria-label="Toggle ${esc(teamName)} squad">
-        ${t.logo ? `<img class="team-logo-sm" src="${esc(t.logo)}" alt="${esc(teamName)} logo" />` : ""}
-        <span class="team-name-toggle">${esc(teamName)}</span>
-        <span class="squad-hint" aria-hidden="true">${isExpanded ? "▲" : "▼"} squad</span>
+      <div class="team-header-row">
+        ${teamLogo}
+        <div class="team-header-content">
+          <div class="item-title team-header-title">
+            <span class="team-name-toggle">${esc(teamName)}</span>
+            ${t.slot ? `<span class="team-slot-chip">Slot ${esc(t.slot)}</span>` : ""}
+            <span class="squad-hint" aria-hidden="true">${isExpanded ? "▲" : "▼"} squad</span>
+          </div>
+          ${subs.length ? `<div class="team-details">${subs.map(sub => `<span class="team-detail">${sub}</span>`).join("")}</div>` : ""}
+        </div>
       </div>
-      ${subs.length ? `<div class="item-sub">${subs.join(" · ")}</div>` : ""}
     </div>
     <div class="item-actions">
       <button class="btn btn-edit" data-action="edit" data-id="${t.id}">Edit</button>
@@ -2217,10 +2795,11 @@ function playerItem(p) {
   const subs = [`Base price: ₹${(p.basePrice || 0).toLocaleString("en-IN")}`];
   if (p.soldTo) subs.push(`Team: ${esc(p.soldTo)}`);
   if (p.iconFor) subs.push(`Icon: ${esc(p.iconFor)}`);
-  if (p.captainFor) subs.push(`Captain: ${esc(p.captainFor)}`);
+  const captainTeams = playerCaptainTeams(p);
+  if (captainTeams.length) subs.push(`Captain: ${captainTeams.map(team => esc(team.name)).join(", ")}`);
   if (p.soldTo && p.soldPrice) subs.push(`Sold @ ₹${Number(p.soldPrice).toLocaleString("en-IN")}`);
   const roleTags = [
-    p.captainFor && `<span class="role-tag role-captain" title="Captain: ${esc(p.captainFor)}">C</span>`,
+    captainTeams.length && `<span class="role-tag role-captain" title="Captain: ${captainTeams.map(team => esc(team.name)).join(", ")}">C</span>`,
     p.iconFor && `<span class="role-tag role-icon" title="Icon: ${esc(p.iconFor)}">I</span>`,
   ].filter(Boolean).join("");
   el.innerHTML = `
@@ -2234,78 +2813,6 @@ function playerItem(p) {
       <button class="btn btn-danger" data-action="delete" data-id="${p.id}">Delete</button>
     </div>`;
   return el;
-}
-
-function initializePlayerPhotoLightbox() {
-  if (document.getElementById("player-photo-lightbox")) return;
-
-  const lightbox = document.createElement("div");
-  lightbox.id = "player-photo-lightbox";
-  lightbox.className = "player-photo-lightbox hidden";
-  lightbox.setAttribute("role", "dialog");
-  lightbox.setAttribute("aria-modal", "true");
-  lightbox.setAttribute("aria-label", "Player photo");
-  lightbox.setAttribute("aria-hidden", "true");
-
-  const image = document.createElement("img");
-  image.className = "player-photo-lightbox-image";
-  image.alt = "Enlarged player photo";
-
-  const closeButton = document.createElement("button");
-  closeButton.type = "button";
-  closeButton.className = "player-photo-lightbox-close";
-  closeButton.setAttribute("aria-label", "Close photo");
-  closeButton.textContent = "×";
-  lightbox.append(image, closeButton);
-  document.body.appendChild(lightbox);
-
-  let previouslyFocused = null;
-  const openPhoto = thumbnail => {
-    const source = thumbnail.currentSrc || thumbnail.getAttribute("src");
-    if (!source) return;
-    previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    image.src = source;
-    image.alt = thumbnail.alt ? `Enlarged photo of ${thumbnail.alt}` : "Enlarged player photo";
-    lightbox.classList.remove("hidden");
-    lightbox.setAttribute("aria-hidden", "false");
-    closeButton.focus();
-  };
-  const closePhoto = () => {
-    if (lightbox.classList.contains("hidden")) return;
-    lightbox.classList.add("hidden");
-    lightbox.setAttribute("aria-hidden", "true");
-    image.removeAttribute("src");
-    if (previouslyFocused && previouslyFocused.isConnected) previouslyFocused.focus();
-  };
-
-  document.addEventListener("click", event => {
-    const target = event.target instanceof Element ? event.target : null;
-    if (!target) return;
-    if (!lightbox.classList.contains("hidden") && lightbox.contains(target)) {
-      closePhoto();
-      event.preventDefault();
-      event.stopPropagation();
-      return;
-    }
-    const thumbnail = target.closest("img.player-thumb");
-    if (thumbnail) {
-      openPhoto(thumbnail);
-      event.preventDefault();
-      event.stopPropagation();
-    }
-  }, true);
-
-  document.addEventListener("keydown", event => {
-    if (event.key === "Escape") {
-      closePhoto();
-      return;
-    }
-    if ((event.key === "Enter" || event.key === " ") &&
-        event.target instanceof HTMLImageElement && event.target.matches("img.player-thumb")) {
-      event.preventDefault();
-      openPhoto(event.target);
-    }
-  });
 }
 
 function noteItem(n) {
@@ -2397,25 +2904,53 @@ function fillSelect(el, options) {
   if (current && options.includes(current)) el.value = current;
 }
 
+function refreshPlayerTeamSelect() {
+  const select = document.querySelector('#players-form select[name="team"]');
+  if (!select) return;
+  const current = select.value;
+  const teams = (Array.isArray(db.teams) ? db.teams : [])
+    .filter(team => team && team.name && !isPlaceholderTeam(team));
+  select.innerHTML = `<option value="">— None —</option>` +
+    teams.map(team =>
+      `<option value="${esc(teamSelectionValue(team))}">${esc(team.name)}</option>`).join("");
+  const selected = teams.find(team =>
+    sameTeamReference(team.id, current) || sameTeamReference(team.name, current));
+  select.value = selected ? teamSelectionValue(selected) : "";
+}
+
 // Captain/Icon dropdowns: hide teams that already have that role;
 // hide the whole field once every team is filled for that role.
 function refreshPlayerRoleSelects(excludeId) {
   const form = document.getElementById("players-form");
   if (!form) return;
-  const teamNames = db.teams.map(t => t.name);
+  const teams = Array.isArray(db.teams) ? db.teams.filter(team => team && team.name) : [];
+  const players = Array.isArray(db.players) ? db.players.filter(Boolean) : [];
   [["captainFor", "f-captain"], ["iconFor", "f-icon"]]
     .forEach(([field, labelId]) => {
       const sel = form.elements[field];
       const label = document.getElementById(labelId);
       if (!sel) return;
-      const taken = new Set(db.players
-        .filter(p => p.id !== excludeId && p[field])
-        .map(p => p[field]));
-      const available = teamNames.filter(n => !taken.has(n));
-      const current = sel.value;
+      const existingPlayer = excludeId != null
+        ? players.find(player => String(player.id) === String(excludeId))
+        : null;
+      const available = field === "captainFor" ? teams : teams.filter(team =>
+        !players.some(player => player !== existingPlayer &&
+          sameTeamReference(player.iconTeamId || player.iconFor, team.id)));
+      const current = sel.value || (existingPlayer && (
+        field === "captainFor"
+          ? existingPlayer.captainTeamId || existingPlayer.captainFor
+          : existingPlayer.iconTeamId || existingPlayer.iconFor
+      )) || "";
+      const currentTeam = teamForReference(current);
+      if (existingPlayer && currentTeam &&
+          !available.some(team => sameTeamReference(team.id, currentTeam.id))) {
+        available.push(currentTeam);
+      }
       sel.innerHTML = `<option value="">— None —</option>` +
-        available.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
-      sel.value = (current && available.includes(current)) ? current : "";
+        available.map(team =>
+          `<option value="${esc(teamSelectionValue(team))}">${esc(team.name)}</option>`).join("");
+      const selected = available.find(team => sameTeamReference(team.id, current));
+      sel.value = selected ? teamSelectionValue(selected) : "";
       if (label) label.classList.toggle("hidden", available.length === 0);
     });
 }
@@ -2492,13 +3027,13 @@ function renderSquadPanel(data) {
   }
   const rows = getTeamSquad(team.name, data)
     .sort((a, b) => {
-      const rank = player => player.captainFor === team.name ? 0
-        : player.iconFor === team.name ? 1 : 2;
+      const rank = player => playerIsCaptainOf(player, team.id) ? 0
+        : playerIsIconOf(player, team.id) ? 1 : 2;
       return rank(a) - rank(b);
     })
     .map(player => {
-      const type = player.captainFor === team.name ? "Captain"
-        : player.iconFor === team.name ? "Icon" : "Player";
+      const type = playerIsCaptainOf(player, team.id) ? "Captain"
+        : playerIsIconOf(player, team.id) ? "Icon" : "Player";
       return {
         name: player.name,
         type,
@@ -2522,7 +3057,8 @@ function donePlayerIds() {
 
 function pendingPlayers() {
   const done = donePlayerIds();
-  return db.players.filter(p => !done.includes(p.id) && !p.soldTo && !p.iconFor && !p.captainFor);
+  return db.players.filter(p => !done.includes(p.id) && !p.soldTo && !p.iconFor &&
+    playerCaptainTeams(p).length === 0);
 }
 
 function resetAuctionAssignments() {
@@ -2533,7 +3069,7 @@ function resetAuctionAssignments() {
     .map(player => player.id));
   boughtIds.forEach(id => {
     const player = db.players.find(item => item.id === id);
-    if (player && !player.captainFor && !player.iconFor) {
+    if (player && playerCaptainTeams(player).length === 0 && !player.iconFor) {
       assignPlayerToTeam(id, "— None —");
     }
   });
@@ -3623,11 +4159,9 @@ function playerPhoto(name) { const p = (db.players || []).find(x => x.name === n
 function avatarImg(src, cls) { return src ? `<img class="${cls}" src="${src}" alt="" />` : ""; }
 function playerTeam(name) { const p = (db.players || []).find(x => x.name === name); return p ? (p.soldTo || "") : ""; }
 function capBadge(name, team) {
-  // Only a real captain: captainFor must be a team name. Blank === blank was
-  // marking every player with no team and no captain as captain.
-  const cap = (db.players || []).find(p => p.name === name && p.captainFor);
+  const cap = (db.players || []).find(p => p.name === name && playerCaptainTeams(p).length);
   if (!cap) return "";
-  if (team && cap.captainFor !== team) return "";
+  if (team && !playerIsCaptainOf(cap, team)) return "";
   return `<span class="cap-c" title="Captain">c</span>`;
 }
 
@@ -3804,14 +4338,23 @@ function playoffStarted(m) {
 // The four competing teams — T1..T4 = first four teams in db.teams
 function topTeams() { return (db.teams || []).slice(0, 4).map(t => t.name); }
 
-// Planned league fixtures, in order (indices into topTeams): Match 1..10
+// Fixture positions are stable slot pairs; assigned teams can change before a match is added.
 const FIXTURE_TEMPLATE = [
-  [0, 1], [2, 3], [0, 3], [1, 2], [0, 2],
-  [1, 3], [0, 1], [2, 3], [0, 3], [1, 2],
+  ["A", "B"], ["C", "D"], ["A", "D"], ["B", "C"], ["A", "C"],
+  ["B", "D"], ["A", "B"], ["C", "D"], ["A", "D"], ["B", "C"],
 ];
 const FIXTURE_LIMIT = 10;   // league matches
 const TEAM_LIMIT = 5;       // league matches per team
 const pairKey = (a, b) => [a, b].sort().join("|");
+function teamsBySlot() {
+  const teams = new Map();
+  (db.teams || []).forEach(team => {
+    if (["A", "B", "C", "D"].includes(team.slot) && !teams.has(team.slot)) {
+      teams.set(team.slot, team);
+    }
+  });
+  return teams;
+}
 
 // The league stage is complete ONLY when all 10 league matches exist and are all
 // completed. Single gate for: playoff creation, the rank tags/highlights in the points
@@ -3826,21 +4369,26 @@ function anyPlayoffStarted() {
   return ["qualifier", "semifinal", "final"].some(s => playoffStarted(findPlayoff(s)));
 }
 
-// Map each planned fixture to a real league match (matched by fixtureNo or teams + order).
+// Map each planned slot pair to a saved match, retaining old matches that lack slot fields.
 function fixtureStatuses() {
-  const teams = topTeams();
-  if (teams.length < 4) return [];
+  const teams = teamsBySlot();
   const league = leagueMatches();
   const assignedMatchIds = new Set();
 
-  return FIXTURE_TEMPLATE.map((pair, i) => {
+  return FIXTURE_TEMPLATE.map(([slotA, slotB], i) => {
     const n = i + 1;
-    const t1 = teams[pair[0]], t2 = teams[pair[1]];
-    const sameTeams = m => pairKey(m.team1, m.team2) === pairKey(t1, t2);
+    const teamA = teams.get(slotA) || null, teamB = teams.get(slotB) || null;
+    const sameTeams = m => teamA && teamB && pairKey(m.team1, m.team2) === pairKey(teamA.name, teamB.name);
     const hasFixtureNo = m => m.fixtureNo !== undefined && m.fixtureNo !== null && m.fixtureNo !== "";
-    let match = league.find(m => !assignedMatchIds.has(m.id) && sameTeams(m) && Number(m.fixtureNo) === n);
+    let match = league.find(m => !assignedMatchIds.has(m.id) &&
+      Number(m.fixtureNo) === n && m.slotA === slotA && m.slotB === slotB);
     if (!match) {
-      const candidates = league.filter(m => !assignedMatchIds.has(m.id) && !hasFixtureNo(m) && sameTeams(m));
+      match = league.find(m => !assignedMatchIds.has(m.id) &&
+        Number(m.fixtureNo) === n && !m.slotA && !m.slotB);
+    }
+    if (!match && teamA && teamB) {
+      const candidates = league.filter(m => !assignedMatchIds.has(m.id) &&
+        !m.slotA && !m.slotB && !hasFixtureNo(m) && sameTeams(m));
       match = candidates[0] || null;
     }
     if (match) assignedMatchIds.add(match.id);
@@ -3850,7 +4398,12 @@ function fixtureStatuses() {
       else if (match.status === "live") st = "Live";
       else st = "Upcoming";
     }
-    return { n, t1, t2, match: match || null, status: st };
+    return {
+      n, slotA, slotB, teamA, teamB,
+      t1: match ? match.team1 : teamA ? teamA.name : `Team ${slotA}`,
+      t2: match ? match.team2 : teamB ? teamB.name : `Team ${slotB}`,
+      match: match || null, status: st,
+    };
   });
 }
 // League matches in fixture-plan order, with any extra league matches appended.
@@ -4278,15 +4831,9 @@ function tournamentPlayerRows() {
 
   function renderIcon() {
     if (!iconEl) return;
-    // Icon player per team: player.iconFor === team name, fallback team.iconPlayer
-    const iconNames = new Set();
-    (db.teams || []).forEach(t => {
-      const p = (db.players || []).find(x => x.iconFor === t.name)
-        || (db.players || []).find(x => x.id === t.iconPlayer || x.name === t.iconPlayer);
-      if (p) iconNames.add(p.name);
-      else if (t.iconPlayer) iconNames.add(t.iconPlayer);
-    });
-    (db.players || []).forEach(p => { if (p.iconFor && !iconNames.size) iconNames.add(p.name); });
+    const iconNames = new Set((db.players || [])
+      .filter(player => playerIconTeam(player))
+      .map(player => player.name));
     const rows = tournamentPlayerRows()
       .filter(r => iconNames.has(r.name))
       .map(r => ({ name: r.name, bat: r.bat, bowl: r.bowl, impact: r.bat.runs + r.bowl.wkts * 25 }))
@@ -4392,31 +4939,40 @@ function tournamentPlayerRows() {
   // Fixtures checklist — the plan the admin follows, with an "Add" button per row.
   function renderFixtures() {
     if (!fixturesEl) return;
-    const teams = topTeams();
-    document.getElementById("fixtures-card")?.classList.toggle("hidden", teams.length < 4);
-    if (teams.length < 4) {
-      fixturesEl.innerHTML = `<div class="empty-state">Add at least 4 teams to see the fixtures plan.</div>`;
-      if (fixturesCounterEl) fixturesCounterEl.textContent = "";
-      return;
-    }
+    document.getElementById("fixtures-card")?.classList.remove("hidden");
     const fx = fixtureStatuses();
     fixturesEl.innerHTML = fx.map(f => {
       const result = f.status === "Completed" && Array.isArray(f.match?.innings)
         ? matchResult(f.match)
         : "";
+      const waiting = !f.match && (!f.teamA || !f.teamB);
       return `
       <div class="fixture-row ${f.match ? "is-added is-clickable" : ""}"${f.match ? ` data-match-id="${esc(f.match.id)}" tabindex="0" role="link" aria-label="View scorecard: Match ${f.n}, ${esc(f.t1)} vs ${esc(f.t2)}"` : ""}>
         <span class="fixture-num">${f.n}</span>
-        <span class="fixture-teams">${esc(f.t1)} <span class="vs">vs</span> ${esc(f.t2)}</span>
+        <span class="fixture-teams">
+          <span class="fixture-side">${esc(f.t1)} <span class="team-slot-chip">Slot ${f.slotA}</span></span>
+          <span class="vs">vs</span>
+          <span class="fixture-side">${esc(f.t2)} <span class="team-slot-chip">Slot ${f.slotB}</span></span>
+        </span>
         <span class="fixture-status fx-${f.status.toLowerCase()}">${f.status}</span>
         ${f.status === "Completed" || f.status === "Live" ? `<span class="fixture-hint">View scorecard ›</span>` : ""}
         ${result ? `<span class="fixture-result">${esc(result)}</span>` : ""}
-        ${session.role === "admin" && !f.match ? `<button class="btn btn-edit fixture-add" data-fx-add="${f.n}">Add</button>` : ""}
+        ${session.role === "admin" && !f.match
+          ? `<button class="btn btn-edit fixture-add" data-fx-add="${f.n}"${waiting ? ` disabled title="Waiting for the draw"` : ""}>Add</button>${waiting ? `<span class="fixture-hint">Waiting for the draw</span>` : ""}`
+          : ""}
       </div>`;
     }).join("");
     if (fixturesCounterEl) {
       const league = leagueMatches();
-      const per = teams.map(t => `${esc(t)}: ${league.filter(m => m.team1 === t || m.team2 === t).length}/${TEAM_LIMIT}`).join(" · ");
+      const slotTeams = teamsBySlot();
+      const per = ["A", "B", "C", "D"].map(slot => {
+        const team = slotTeams.get(slot);
+        const name = team ? team.name : `Team ${slot}`;
+        const count = team
+          ? league.filter(m => m.team1 === team.name || m.team2 === team.name).length
+          : fx.filter(f => f.match && (f.slotA === slot || f.slotB === slot)).length;
+        return `${esc(name)}: ${count}/${TEAM_LIMIT}`;
+      }).join(" · ");
       fixturesCounterEl.innerHTML = `League matches added: <b>${league.length} / ${FIXTURE_LIMIT}</b><span class="fx-per">${per}</span>`;
     }
   }
@@ -4506,11 +5062,10 @@ function tournamentPlayerRows() {
     const btn = e.target.closest("[data-fx-add]");
     if (!btn || session.role !== "admin" || !form) return;
     const n = Number(btn.dataset.fxAdd);
-    const pair = FIXTURE_TEMPLATE[n - 1];
-    const teams = topTeams();
-    if (!pair || teams.length < 4) return;
-    form.querySelector('select[name="team1"]').value = teams[pair[0]];
-    form.querySelector('select[name="team2"]').value = teams[pair[1]];
+    const fixture = fixtureStatuses().find(item => item.n === n);
+    if (!fixture || !fixture.teamA || !fixture.teamB || fixture.match) return;
+    form.querySelector('select[name="team1"]').value = fixture.teamA.name;
+    form.querySelector('select[name="team2"]').value = fixture.teamB.name;
     form.dataset.fixtureNo = String(n);
     form.classList.remove("hidden");
     listEl?.classList.add("hidden");
@@ -4532,8 +5087,12 @@ function tournamentPlayerRows() {
     const createdMatch = newMatch(team1, team2, fd.get("date") || "", Number(fd.get("overs")) || 20, fd.get("venue") || "", fd.get("tournament") || "");
     const fixtureNo = Number(form.dataset.fixtureNo);
     const fixturePair = FIXTURE_TEMPLATE[fixtureNo - 1];
-    if (fixturePair && pairKey(team1, team2) === pairKey(topTeams()[fixturePair[0]], topTeams()[fixturePair[1]])) {
+    const assigned = teamsBySlot();
+    if (fixturePair && assigned.get(fixturePair[0]) && assigned.get(fixturePair[1]) &&
+        pairKey(team1, team2) === pairKey(assigned.get(fixturePair[0]).name, assigned.get(fixturePair[1]).name)) {
       createdMatch.fixtureNo = fixtureNo;
+      createdMatch.slotA = fixturePair[0];
+      createdMatch.slotB = fixturePair[1];
     }
     db.matches.push(createdMatch);
     saveDB(db);
@@ -5586,6 +6145,11 @@ function applyRemoteData(data, source = "remote") {
     else if (k in db) db[k] = data[k];
   });
   normalizeTournaments();
+  normalizePlayerTeams();
+  renderList("teams", teamItem);
+  renderList("players", playerItem);
+  const playersForm = document.getElementById("players-form");
+  if (!playersForm || playersForm.classList.contains("hidden")) refreshPlayerRoleSelects(null);
   observeMatchCelebrations(db.matches);
   updateRequiredRunsTracker();
   window.__renderMatch?.();
@@ -6002,7 +6566,8 @@ function initializePlayerRegistrationReview() {
     if (!sbClient) throw new Error("Supabase is unavailable. Check the connection and retry.");
 
     if (!addedPlayers.has(id)) {
-      const player = createPlayerRecord({
+      const existingPlayer = db.players.find(player => samePlayerName(player.name, name));
+      const player = existingPlayer || createPlayerRecord({
         name, role, photo, basePrice: 0, team: "", iconFor: "", captainFor: "",
       });
       addedPlayers.set(id, player);
@@ -6247,7 +6812,6 @@ const myNotes = n => n.owner === (session.email || session.name);
 function bindStaticUI() {
   initializeCelebrationAudio();
   initializeRequiredRunsTracker();
-  initializePlayerPhotoLightbox();
   bindTeamSquadInteractions();
   // Hide owner-only nav links for non-owners
   document.querySelectorAll('a[href="my-tournament.html"], a[href="my-auction.html"], a[href="my-team.html"], a[href="notes.html"]')
@@ -6257,7 +6821,7 @@ function bindStaticUI() {
   bindDetailSection("auction", "auction", ["name", "datetime", "tournament"]);
   bindDetailSection("my-tournament", "myTournament", ["team", "captain", "budget"]);
   bindDetailSection("my-auction", "myAuction", ["team", "purse", "status"]);
-  bindListSection("teams", ["name", "owner", "email", "tournament", "auction", "budget", "purse", "status", "iconPlayer"], teamItem);
+  bindListSection("teams", ["name", "slot", "email", "tournament", "auction", "budget", "purse", "status"], teamItem);
   bindListSection("players", ["name", "role", "basePrice", "team", "iconFor", "captainFor"], playerItem);
   bindListSection("links", ["title", "url"], linkItem);
   bindListSection("notes", ["text"], noteItem, myNotes);
@@ -6268,10 +6832,20 @@ function bindStaticUI() {
 // the shared (remote) snapshot has been merged in.
 function paintUI() {
   // Populate association dropdowns from existing data
-  fillSelect(q('#teams-form select[name="tournament"]'), db.tournament.name ? [db.tournament.name] : []);
+  const teamTournamentOptions = (Array.isArray(db.tournaments) ? db.tournaments : [])
+    .map(tournament => tournament.name).filter(Boolean);
+  (Array.isArray(db.teams) ? db.teams : []).forEach(team => {
+    if (team && team.tournament && !teamTournamentOptions.includes(team.tournament)) {
+      teamTournamentOptions.push(team.tournament);
+    }
+  });
+  if (db.tournament.name && !teamTournamentOptions.includes(db.tournament.name)) {
+    teamTournamentOptions.push(db.tournament.name);
+  }
+  fillSelect(q('#teams-form select[name="tournament"]'), teamTournamentOptions);
   fillSelect(q('#teams-form select[name="auction"]'),    db.auction.name    ? [db.auction.name]    : []);
   fillSelect(q('#auction-form select[name="tournament"]'), db.tournament.name ? [db.tournament.name] : []);
-  fillSelect(q('#players-form select[name="team"]'),     db.teams.map(t => t.name));
+  refreshPlayerTeamSelect();
   refreshPlayerRoleSelects(null);
 
   renderTournamentCards();
@@ -6288,7 +6862,7 @@ const ownerTeam = session.role === "owner"
   : null;
 
 const myTournView = ownerTeam
-  ? { team: ownerTeam.name, captain: ownerTeam.owner, budget: ownerTeam.budget || 0,
+  ? { team: ownerTeam.name, captain: teamCaptainPlayer(ownerTeam)?.name || "Not Assigned", budget: ownerTeam.budget || 0,
       tournament: ownerTeam.tournament, auction: ownerTeam.auction }
   : db.myTournament;
 const myAuctView = ownerTeam
@@ -6305,19 +6879,21 @@ if (myTeamHeader) {
   if (ownerTeam) {
     const idx = db.teams.indexOf(ownerTeam);
     const letter = idx >= 0 ? String.fromCharCode(65 + idx) : "?";
-    const captainName = ownerTeam.owner || session.name || session.email || "Owner";
-    const roleRank = p => p.captainFor === ownerTeam.name ? 0
-      : p.iconFor === ownerTeam.name ? 1 : 2;
+    const captain = teamCaptainPlayer(ownerTeam);
+    const iconPlayer = teamIconPlayer(ownerTeam);
+    const captainName = captain ? captain.name : "Not Assigned";
+    const roleRank = p => playerIsCaptainOf(p, ownerTeam.id) ? 0
+      : playerIsIconOf(p, ownerTeam.id) ? 1 : 2;
     const squad = getTeamSquad(ownerTeam.name)
       .sort((a, b) => roleRank(a) - roleRank(b));
     const purseLeft = Math.max(0, (ownerTeam.purse || ownerTeam.budget || 0) - teamSoldSum(db, ownerTeam));
     const subs = [`Owner / Captain: ${esc(captainName)}`];
-    if (ownerTeam.iconPlayer) subs.push(`Icon: ${esc(ownerTeam.iconPlayer)}`);
+    subs.push(`Icon: ${esc(iconPlayer ? iconPlayer.name : "Not Assigned")}`);
     if (ownerTeam.tournament) subs.push(`🏆 ${esc(ownerTeam.tournament)}`);
     if (ownerTeam.auction) subs.push(`🔨 ${esc(ownerTeam.auction)}`);
     subs.push(`Purse left ₹${purseLeft.toLocaleString("en-IN")}`);
     subs.push(`Squad: ${squad.length}`);
-    const logoSm = ownerTeam.logo ? `<img class="team-logo-sm" src="${ownerTeam.logo}" alt="${esc(ownerTeam.name)} logo" />` : "";
+    const logoSm = ownerTeam.logo ? `<img class="team-logo-sm team-logo-clickable" src="${esc(ownerTeam.logo)}" alt="${esc(ownerTeam.name)} logo" aria-label="Enlarge ${esc(ownerTeam.name)} logo" role="button" tabindex="0" data-logo-caption="${esc(ownerTeam.name)}" />` : "";
     myTeamHeader.innerHTML = `
       <div class="item">
         <div class="item-main">

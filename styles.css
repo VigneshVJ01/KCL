@@ -746,6 +746,7 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
 @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .55; } }
 
 /* ============ PLAYER PHOTOS ============ */
+img:not(.player-photo-lightbox-image) { cursor: zoom-in; }
 .player-thumb {
   width: 64px; height: 64px; border-radius: 50%; object-fit: cover; object-position: center top;
   border: 2.5px solid var(--red); flex-shrink: 0;
@@ -784,6 +785,15 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
   display: flex; width: 90px; height: 90px; align-items: center;
   justify-content: center; border: 2px solid var(--line); border-radius: 14px;
   background: #F3F4F6; color: var(--muted); font-size: 2rem;
+}
+.team-source-preview { display: flex; align-items: center; gap: 12px; }
+.team-source-preview .photo-preview,
+.team-source-preview .photo-preview-placeholder {
+  width: 72px; height: 72px; border-radius: 12px;
+}
+.team-source-name {
+  color: var(--text); font-size: .9rem; font-weight: 600;
+  letter-spacing: 0; text-transform: none;
 }
 .photo-remove {
   position: absolute; top: -8px; right: -8px; z-index: 1;
@@ -1240,14 +1250,49 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
 }
 
 /* ============ CLICKABLE TEAM SQUAD ============ */
-.item.has-squad { flex-wrap: wrap; }
-.item.has-squad .team-squad-toggle {
-  cursor: pointer; touch-action: manipulation;
+.item.has-squad {
+  flex-wrap: wrap; cursor: pointer;
+  transition: background .15s ease, box-shadow .15s ease;
 }
-.item.has-squad .team-squad-toggle:focus-visible {
-  outline: 2px solid var(--red); outline-offset: 3px; border-radius: 4px;
+.item.has-squad:hover { background: #FFFEFA; box-shadow: 0 3px 12px rgba(0,0,0,.09); }
+.item.has-squad:focus-visible { outline: 2px solid var(--red); outline-offset: 2px; }
+.team-header-row { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
+.team-header-content { flex: 1; min-width: 0; }
+.team-header-title {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+  touch-action: manipulation;
 }
+.team-details {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px;
+  margin-top: 2px; color: var(--muted); font-size: 14px;
+}
+.team-detail:not(:last-child)::after { content: "·"; margin-left: 4px; }
 .team-name-toggle, .item.has-squad .squad-hint { cursor: pointer; }
+.team-slot-chip {
+  display: inline-block; padding: 2px 7px; border: 1px solid rgba(201,151,35,.55);
+  border-radius: 999px; background: #FFF8E1; color: #805D08;
+  font-size: .64rem; font-weight: 800; line-height: 1.25; white-space: nowrap;
+}
+.team-logo {
+  display: flex; align-items: center; justify-content: center;
+  width: 84px; height: 84px; flex: 0 0 84px; border-radius: 16px;
+  border: 1px solid var(--gold); object-fit: cover;
+}
+.team-logo-clickable, .team-logo-sm { cursor: zoom-in; }
+.team-logo-clickable:focus-visible, .team-logo-sm:focus-visible {
+  outline: 3px solid var(--gold); outline-offset: 3px;
+}
+.team-logo-empty {
+  background: linear-gradient(135deg, var(--red), var(--red-dark));
+  color: #fff; font-size: 1.4rem; font-weight: 900;
+}
+.item.has-squad .item-actions { align-items: center; }
+@media (max-width: 600px) {
+  .team-logo { width: 64px; height: 64px; flex-basis: 64px; }
+  .team-logo-empty { font-size: 1.15rem; }
+  .item.has-squad .item-main { flex-basis: 100%; }
+  .item.has-squad .item-actions { margin-left: 76px; }
+}
 .squad-hint {
   font-size: .68rem; font-weight: 700; color: var(--muted);
   border: 1px solid var(--line); border-radius: 999px; padding: 2px 8px;
@@ -1302,6 +1347,13 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
   width: 28px; height: 28px; border-radius: 8px; object-fit: cover;
   vertical-align: middle; margin-right: 6px;
 }
+.photo-lightbox-caption {
+  display: none; max-width: 90vw; color: #fff; text-align: center;
+  font-size: 1rem; font-weight: 700;
+}
+.team-logo-lightbox { flex-direction: column; gap: 14px; }
+.team-logo-lightbox .player-photo-lightbox-image { max-height: 80vh; }
+.team-logo-lightbox .photo-lightbox-caption { display: block; }
 .icon-player-line {
   display: flex; align-items: center; gap: 8px;
   font-size: .9rem; font-weight: 700; color: var(--ink);
@@ -2454,7 +2506,8 @@ main > :first-child,
   flex-shrink: 0; width: 26px; height: 26px; line-height: 26px; text-align: center;
   background: var(--navy); color: #fff; border-radius: 50%; font-weight: 800; font-size: .8rem;
 }
-.fixture-teams { flex: 1; font-weight: 600; min-width: 140px; }
+.fixture-teams { flex: 1; font-weight: 600; min-width: 140px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.fixture-side { display: inline-flex; align-items: center; gap: 5px; }
 .fixture-status {
   font-size: .7rem; font-weight: 700; text-transform: uppercase; letter-spacing: .4px;
   padding: 3px 10px; border-radius: 999px; background: var(--line); color: var(--muted);
@@ -2469,6 +2522,7 @@ main > :first-child,
 .fixture-hint { margin-left: auto; color: var(--muted); font-size: .75rem; font-weight: 600; white-space: nowrap; }
 .fixture-result { flex-basis: 100%; margin: -4px 0 2px 36px; color: #15803D; font-size: .82rem; font-weight: 600; }
 .fixture-add { padding: 5px 14px; font-size: .78rem; }
+.fixture-add:disabled { cursor: not-allowed; opacity: .55; }
 .fx-per { display: block; margin-top: 2px; }
 #fixtures-counter { text-align: right; line-height: 1.35; }
 @keyframes fixture-live-pulse { 50% { opacity: .35; transform: scale(.8); } }

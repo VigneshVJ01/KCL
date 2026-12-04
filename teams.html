@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://oaznjrsrkrxnsvqdrsxb.supabase.co" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <noscript><link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" /></noscript>
-  <link rel="stylesheet" href="styles.css?v=21" />
+  <link rel="stylesheet" href="styles.css?v=26" />
   <script>try{var __s=JSON.parse(localStorage.getItem("kclwind_session")||"null");if(!__s||__s.role!=="owner")document.documentElement.classList.add("no-owner-links")}catch(e){document.documentElement.classList.add("no-owner-links")}</script>
 </head>
 <body>
@@ -52,7 +52,12 @@
       <div id="teams-list" class="item-list" aria-live="polite"></div>
       <form id="teams-form" class="edit-form hidden">
         <label>Team Name<input type="text" name="name" required /></label>
-        <label>Owner / Captain<input type="text" name="owner" /></label>
+        <label>Draw Slot
+          <select name="slot">
+            <option value="">None</option><option value="A">Team A</option><option value="B">Team B</option>
+            <option value="C">Team C</option><option value="D">Team D</option>
+          </select>
+        </label>
         <label>Email Id<input type="email" name="email" placeholder="owner@example.com" /></label>
         <label>Associated Tournament
           <select name="tournament"><option value="">— None —</option></select>
@@ -68,18 +73,25 @@
           </select>
         </label>
         <label>Team Logo
-          <input type="file" name="logo" accept="image/*" />
+          <div class="team-source-preview">
+            <img id="logo-preview" class="photo-preview hidden" alt="Team logo preview" />
+            <div id="logo-placeholder" class="photo-preview-placeholder">🏏</div>
+          </div>
         </label>
-        <img id="logo-preview" class="photo-preview hidden" alt="Team logo preview" />
-        <label>Owner / Captain Photo
-          <input type="file" name="ownerPhoto" accept="image/*" />
+        <label>Owner / Captain
+          <div class="team-source-preview">
+            <img id="owner-photo-preview" class="photo-preview hidden" alt="Captain photo preview" />
+            <div id="owner-photo-placeholder" class="photo-preview-placeholder">👤</div>
+            <span id="team-owner-display" class="team-source-name">Not Assigned</span>
+          </div>
         </label>
-        <img id="owner-photo-preview" class="photo-preview hidden" alt="Captain photo preview" />
-        <label>Icon Player<input type="text" name="iconPlayer" placeholder="Icon player name" /></label>
-        <label>Icon Player Photo
-          <input type="file" name="iconPlayerPhoto" accept="image/*" />
+        <label>Icon Player
+          <div class="team-source-preview">
+            <img id="icon-player-photo-preview" class="photo-preview hidden" alt="Icon player photo preview" />
+            <div id="icon-player-photo-placeholder" class="photo-preview-placeholder">👤</div>
+            <span id="team-icon-player-display" class="team-source-name">Not Assigned</span>
+          </div>
         </label>
-        <img id="icon-player-photo-preview" class="photo-preview hidden" alt="Icon player photo preview" />
         <div class="form-actions">
           <button type="submit" class="btn btn-primary">Save</button>
           <button type="button" class="btn btn-cancel" data-cancel="teams">Cancel</button>
@@ -109,6 +121,7 @@
     </div>
   </footer>
 
-  <script src="app.js?v=19"></script>
+  <script src="image-lightbox.js?v=1"></script>
+  <script src="app.js?v=27"></script>
 </body>
 </html>

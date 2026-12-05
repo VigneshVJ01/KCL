@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://oaznjrsrkrxnsvqdrsxb.supabase.co" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <noscript><link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" /></noscript>
-  <link rel="stylesheet" href="styles.css?v=27" />
+  <link rel="stylesheet" href="styles.css?v=28" />
   <script>try{var __s=JSON.parse(localStorage.getItem("kclwind_session")||"null");if(!__s||__s.role!=="owner")document.documentElement.classList.add("no-owner-links")}catch(e){document.documentElement.classList.add("no-owner-links")}</script>
 </head>
 <body>
@@ -65,8 +65,8 @@
         <label>Associated Auction
           <select name="auction"><option value="">— None —</option></select>
         </label>
-        <label>Budget (₹)<input type="number" name="budget" min="0" value="0" /></label>
-        <label>Purse (₹)<input type="number" name="purse" min="0" value="0" /></label>
+        <label>Budget (points)<input type="number" name="budget" min="0" step="1" value="0" /></label>
+        <label>Purse (points)<input type="number" name="purse" min="0" step="1" value="0" /></label>
         <label>Status
           <select name="status">
             <option>Registered</option><option>Confirmed</option><option>Pending</option><option>Withdrawn</option>
@@ -123,6 +123,6 @@
   </footer>
 
   <script src="image-lightbox.js?v=1"></script>
-  <script src="app.js?v=28"></script>
+  <script src="app.js?v=29"></script>
 </body>
 </html>

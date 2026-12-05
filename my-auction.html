@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://oaznjrsrkrxnsvqdrsxb.supabase.co" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <noscript><link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" /></noscript>
-  <link rel="stylesheet" href="styles.css?v=27" />
+  <link rel="stylesheet" href="styles.css?v=28" />
   <script>try{var __s=JSON.parse(localStorage.getItem("kclwind_session")||"null");if(!__s||__s.role!=="owner")document.documentElement.classList.add("no-owner-links")}catch(e){document.documentElement.classList.add("no-owner-links")}</script>
 </head>
 <body>
@@ -51,15 +51,15 @@
       </div>
       <div id="my-auction-view" class="detail-grid">
         <div class="detail"><span class="label">Auction Team</span><span class="value" data-field="team">—</span></div>
-        <div class="detail"><span class="label">Purse (₹)</span><span class="value" data-field="purse">—</span></div>
-        <div class="detail"><span class="label">Remaining Purse (₹)</span><span class="value" id="my-auction-remaining">—</span></div>
+        <div class="detail"><span class="label">Purse (points)</span><span class="value" data-field="purse">—</span></div>
+        <div class="detail"><span class="label">Remaining Points</span><span class="value" id="my-auction-remaining">—</span></div>
         <div class="detail"><span class="label">Status</span><span class="value" data-field="status">—</span></div>
         <div class="detail"><span class="label">Associated Tournament</span><span class="value" data-field="tournament">—</span></div>
         <div class="detail"><span class="label">Associated Auction</span><span class="value" data-field="auction">—</span></div>
       </div>
       <form id="my-auction-form" class="edit-form hidden">
         <label>Auction Team<input type="text" name="team" required /></label>
-        <label>Purse (₹)<input type="number" name="purse" min="0" value="0" /></label>
+        <label>Purse (points)<input type="number" name="purse" min="0" step="1" value="0" /></label>
         <label>Status
           <select name="status">
             <option>Registered</option><option>Confirmed</option><option>Pending</option><option>Withdrawn</option>
@@ -80,6 +80,6 @@
   </footer>
 
   <script src="image-lightbox.js?v=1"></script>
-  <script src="app.js?v=28"></script>
+  <script src="app.js?v=29"></script>
 </body>
 </html>

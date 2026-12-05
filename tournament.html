@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://oaznjrsrkrxnsvqdrsxb.supabase.co" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <noscript><link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" /></noscript>
-  <link rel="stylesheet" href="styles.css?v=27" />
+  <link rel="stylesheet" href="styles.css?v=28" />
   <script>try{var __s=JSON.parse(localStorage.getItem("kclwind_session")||"null");if(!__s||__s.role!=="owner")document.documentElement.classList.add("no-owner-links")}catch(e){document.documentElement.classList.add("no-owner-links")}</script>
 </head>
 <body>
@@ -74,14 +74,14 @@
       <div id="my-tournament-view" class="detail-grid">
         <div class="detail"><span class="label">My Team</span><span class="value" data-field="team">—</span></div>
         <div class="detail"><span class="label">Captain</span><span class="value" data-field="captain">—</span></div>
-        <div class="detail"><span class="label">Budget (₹)</span><span class="value" data-field="budget">—</span></div>
+        <div class="detail"><span class="label">Budget (points)</span><span class="value" data-field="budget">—</span></div>
         <div class="detail"><span class="label">Associated Tournament</span><span class="value" data-field="tournament">—</span></div>
         <div class="detail"><span class="label">Associated Auction</span><span class="value" data-field="auction">—</span></div>
       </div>
       <form id="my-tournament-form" class="edit-form hidden">
         <label>My Team<input type="text" name="team" required /></label>
         <label>Captain<input type="text" name="captain" /></label>
-        <label>Budget (₹)<input type="number" name="budget" min="0" value="0" /></label>
+        <label>Budget (points)<input type="number" name="budget" min="0" step="1" value="0" /></label>
         <div class="form-actions">
           <button type="submit" class="btn btn-primary">Save</button>
           <button type="button" class="btn btn-cancel" data-cancel="my-tournament">Cancel</button>
@@ -97,6 +97,6 @@
   </footer>
 
   <script src="image-lightbox.js?v=1"></script>
-  <script src="app.js?v=28"></script>
+  <script src="app.js?v=29"></script>
 </body>
 </html>

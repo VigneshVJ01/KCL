@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://oaznjrsrkrxnsvqdrsxb.supabase.co" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <noscript><link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" /></noscript>
-  <link rel="stylesheet" href="styles.css?v=27" />
+  <link rel="stylesheet" href="styles.css?v=28" />
   <script>try{var __s=JSON.parse(localStorage.getItem("kclwind_session")||"null");if(!__s||__s.role!=="owner")document.documentElement.classList.add("no-owner-links")}catch(e){document.documentElement.classList.add("no-owner-links")}</script>
 </head>
 <body>
@@ -83,8 +83,8 @@
                   <select id="ao-team-select"></select>
                 </div>
                 <div class="team-picker-field">
-                  <label for="ao-price">Sold at (₹):</label>
-                  <input id="ao-price" type="number" min="0" class="ao-price-input" />
+                  <label for="ao-price">Sold for (points):</label>
+                  <input id="ao-price" type="number" min="0" step="1" placeholder="Points" class="ao-price-input" />
                 </div>
                 <div class="team-picker-actions">
                   <div id="ao-price-error" class="price-error hidden"></div>
@@ -108,7 +108,7 @@
               <div class="squad-table-wrap">
                 <table class="squad-table">
                   <thead>
-                    <tr><th>#</th><th>Player Name</th><th>Type</th><th>Price</th></tr>
+                    <tr><th>#</th><th>Player Name</th><th>Type</th><th>POINTS</th></tr>
                   </thead>
                   <tbody id="ao-squad-body"></tbody>
                 </table>
@@ -122,7 +122,7 @@
           <div id="ao-unsold-confirm" class="ao-unsold-confirm hidden">
             <div class="ao-unsold-confirm-card" role="dialog" aria-modal="true"
               aria-labelledby="ao-unsold-confirm-title">
-              <p id="ao-unsold-confirm-title">Mark <span id="ao-unsold-confirm-player"></span> as unsold?</p>
+              <p id="ao-unsold-confirm-title">Mark <span id="ao-unsold-confirm-player"></span> as unsold? No points will be spent.</p>
               <div class="ao-unsold-confirm-actions">
                 <button id="ao-unsold-confirm-yes" class="btn" type="button">Yes, mark unsold</button>
                 <button id="ao-unsold-confirm-cancel" class="btn" type="button">Cancel</button>
@@ -153,6 +153,6 @@
   </footer>
 
   <script src="image-lightbox.js?v=1"></script>
-  <script src="app.js?v=28"></script>
+  <script src="app.js?v=29"></script>
 </body>
 </html>

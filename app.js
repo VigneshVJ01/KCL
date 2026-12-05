@@ -76,6 +76,15 @@ function mergeTombstones(a, b) {
   return [...new Set([...(a || []), ...(b || [])])].slice(-300);
 }
 
+function fmtPoints(n) {
+  const numeric = Number(n);
+  const parsed = Number.isFinite(numeric)
+    ? numeric
+    : Number(String(n ?? "").replace(/[^\d.-]/g, ""));
+  const points = Number.isFinite(parsed) ? parsed : 0;
+  return `${points.toLocaleString("en-IN")} ${points === 1 ? "pt" : "pts"}`;
+}
+
 async function initRemoteDB() {
   let client = null;
   try {
@@ -443,7 +452,7 @@ function publishLiveAuctionState({ resetRevision = false, ended = false } = {}) 
         type: playerIsCaptainOf(player, selectedTeam.id) ? "Captain"
           : playerIsIconOf(player, selectedTeam.id) ? "Icon" : "Player",
         price: playerIsCaptainOf(player, selectedTeam.id) || playerIsIconOf(player, selectedTeam.id)
-          ? "Nil" : inr(player.soldPrice || 0),
+          ? "Nil" : fmtPoints(player.soldPrice || 0),
       }))
     : [];
   const events = resetRevision ? [] : [...liveAuctionEvents];
@@ -2172,8 +2181,10 @@ function renderDetails(section, dbKey, data) {
     const v = data[f];
     el.textContent = f === "datetime"
       ? fmtDT(v)
-      : (v === "" || v == null ? "—"
-        : typeof v === "number" ? v.toLocaleString("en-IN") : v);
+      : f === "budget" || f === "purse"
+        ? fmtPoints(v)
+        : (v === "" || v == null ? "—"
+          : typeof v === "number" ? v.toLocaleString("en-IN") : v);
   });
 }
 
@@ -2765,8 +2776,8 @@ function teamItem(team) {
   if (t.auction) tournamentDetails.push(`🔨 ${esc(t.auction)}`);
   if (tournamentDetails.length) detailGroups.push(tournamentDetails);
   const auctionDetails = [];
-  if (t.budget) auctionDetails.push(`Budget ₹${Number(t.budget).toLocaleString("en-IN")}`);
-  if (t.purse) auctionDetails.push(`Purse ₹${Number(t.purse).toLocaleString("en-IN")}`);
+  if (t.budget) auctionDetails.push(`Budget ${fmtPoints(t.budget)}`);
+  if (t.purse) auctionDetails.push(`Purse ${fmtPoints(t.purse)}`);
   if (t.status) auctionDetails.push(esc(t.status));
   if (auctionDetails.length) detailGroups.push(auctionDetails);
 
@@ -2800,7 +2811,7 @@ function teamItem(team) {
             : `<div class="player-thumb player-thumb-empty">🏏</div>`}
           <span class="squad-name">${esc(p.name)}${tags}</span>
           <span class="badge">${esc(p.role || "Player")}</span>
-          <span class="squad-price">₹${priceVal.toLocaleString("en-IN")}</span>
+          <span class="squad-price">${fmtPoints(priceVal)}</span>
         </div>`;
       }).join("")
     : `<div class="squad-empty">No players in this squad yet.</div>`;
@@ -2833,12 +2844,12 @@ function playerItem(p) {
   const thumb = p.photo
     ? `<img class="player-thumb" src="${p.photo}" alt="${esc(p.name)}" role="button" tabindex="0" />`
     : `<div class="player-thumb player-thumb-empty">🏏</div>`;
-  const subs = [`Base price: ₹${(p.basePrice || 0).toLocaleString("en-IN")}`];
+  const subs = [`Base points: ${fmtPoints(p.basePrice)}`];
   if (p.soldTo) subs.push(`Team: ${esc(p.soldTo)}`);
   if (p.iconFor) subs.push(`Icon: ${esc(p.iconFor)}`);
   const captainTeams = playerCaptainTeams(p);
   if (captainTeams.length) subs.push(`Captain: ${captainTeams.map(team => esc(team.name)).join(", ")}`);
-  if (p.soldTo && p.soldPrice) subs.push(`Sold @ ₹${Number(p.soldPrice).toLocaleString("en-IN")}`);
+  if (p.soldTo && p.soldPrice) subs.push(`Sold @ ${fmtPoints(p.soldPrice)}`);
   const roleTags = [
     captainTeams.length && `<span class="role-tag role-captain" title="Captain: ${captainTeams.map(team => esc(team.name)).join(", ")}">C</span>`,
     p.iconFor && `<span class="role-tag role-icon" title="Icon: ${esc(p.iconFor)}">I</span>`,
@@ -3038,7 +3049,6 @@ let squadTeamName = null;
 let lastSoldRowId = null;
 
 /* ---------- Team squad panel (admin stage + live viewer) ---------- */
-function inr(n) { return "₹" + (Number(n) || 0).toLocaleString("en-IN"); }
 
 function teamSoldSum(data, t) {
   return getTeamSquad(t.name, data)
@@ -3078,7 +3088,7 @@ function renderSquadPanel(data) {
       return {
         name: player.name,
         type,
-        price: type === "Player" ? inr(player.soldPrice || 0) : "Nil",
+        price: type === "Player" ? fmtPoints(player.soldPrice || 0) : "Nil",
         pid: player.id,
       };
     });
@@ -3088,7 +3098,7 @@ function renderSquadPanel(data) {
           <td>${i + 1}</td><td>${esc(r.name)}</td><td class="squad-type">${r.type}</td><td>${r.price}</td>
         </tr>`).join("")
     : `<tr><td colspan="4" class="squad-empty">No squad yet</td></tr>`;
-  if (aoSquadPurse) aoSquadPurse.textContent = `Remaining Purse: ${inr(remainingPurse(data, team))}`;
+  if (aoSquadPurse) aoSquadPurse.textContent = `Remaining Points: ${fmtPoints(remainingPurse(data, team))}`;
   if (aoSquadCount) aoSquadCount.textContent = `Players: ${rows.length}`;
 }
 
@@ -3169,7 +3179,7 @@ function showStagePlayer(p) {
   aoCounter.textContent = `${sold} sold · ${pendingPlayers().length} left · ${unsold} unsold`;
   aoDetails.innerHTML = `
     <span class="badge">${esc(p.role || "Player")}</span>
-    <span class="stage-price">Base: ₹${(p.basePrice || 0).toLocaleString("en-IN")}</span>
+    <span class="stage-price">Base: ${fmtPoints(p.basePrice)}</span>
     ${p.soldTo ? `<div class="stage-team">${esc(p.soldTo)}</div>` : ""}`;
 
   // Publish current player for mirrored viewers
@@ -3339,11 +3349,11 @@ if (overlay) {
     if (!teamName || !stageCurrent || celebrating) return;
     const soldPrice = Math.max(0, Number(aoPriceInput?.value) || stageCurrent.basePrice || 0);
 
-    // Validate: price cannot exceed team's remaining purse
+    // Validate: points cannot exceed team's remaining points
     const team = db.teams.find(t => t.name === teamName);
     if (team && soldPrice > remainingPurse(db, team)) {
       if (aoPriceError) {
-        aoPriceError.textContent = `Price exceeds remaining purse (${inr(remainingPurse(db, team))})`;
+        aoPriceError.textContent = "Points cannot be more than the team's remaining points";
         aoPriceError.classList.remove("hidden");
       }
       return;
@@ -3372,7 +3382,7 @@ if (overlay) {
     saveDB(db);
     publishLiveAuctionState();
     renderSquadPanel(db);
-    stageToast(`SOLD → ${teamName} @ ${inr(soldPrice)} (${stageCurrent.name})`, "sold");
+    stageToast(`SOLD to ${teamName} · ${stageCurrent.name} · ${fmtPoints(soldPrice)}`, "sold");
 
     // Celebration, then auto-advance
     showConfetti();
@@ -3575,7 +3585,7 @@ function initViewerStage() {
       if (type === "sold") {
         const parts = [`SOLD to ${event.team || "team"}`, player];
         if (event.price != null && event.price !== "" && Number.isFinite(Number(event.price))) {
-          parts.push(inr(Number(event.price)));
+          parts.push(fmtPoints(Number(event.price)));
         }
         enqueueToast({
           text: parts.join(" · "),
@@ -3772,13 +3782,13 @@ function initViewerStage() {
             <td>${index + 1}</td>
             <td>${esc(row.name)}</td>
             <td class="squad-type">${esc(row.type)}</td>
-            <td>${esc(row.price)}</td>
+            <td>${row.price === "Nil" ? "Nil" : fmtPoints(row.price)}</td>
           </tr>`).join("")
         : `<tr><td colspan="4" class="squad-empty">No squad yet</td></tr>`;
     }
     if (vSquadPurse) {
       vSquadPurse.textContent = team
-        ? `Remaining Purse: ${inr(state.remainingPurse)}`
+        ? `Remaining Points: ${fmtPoints(state.remainingPurse)}`
         : "";
     }
     if (vSquadCount) {
@@ -3800,7 +3810,7 @@ function initViewerStage() {
       vName.textContent = player.name || "Loading player...";
       vDetails.innerHTML = `
         <span class="badge">${esc(player.role || "Player")}</span>
-        <span class="stage-price">Base: ₹${(Number(player.basePrice) || 0).toLocaleString("en-IN")}</span>`;
+        <span class="stage-price">Base: ${fmtPoints(player.basePrice)}</span>`;
       showPlayerPhoto(state.stagePlayerId, player);
       if (!photoCache.has(String(state.stagePlayerId))) requestPlayerPhoto(state.stagePlayerId);
     }
@@ -6936,7 +6946,7 @@ if (myTeamHeader) {
     if (ownerTeam.tournament) tournamentDetails.push(`🏆 ${esc(ownerTeam.tournament)}`);
     if (ownerTeam.auction) tournamentDetails.push(`🔨 ${esc(ownerTeam.auction)}`);
     if (tournamentDetails.length) detailGroups.push(tournamentDetails);
-    detailGroups.push([`Purse left ₹${purseLeft.toLocaleString("en-IN")}`]);
+    detailGroups.push([`Purse left: ${fmtPoints(purseLeft)}`]);
     detailGroups.push([`Squad: ${squad.length}`]);
     const logoSm = ownerTeam.logo ? `<img class="team-logo-sm team-logo-clickable" src="${esc(ownerTeam.logo)}" alt="${esc(ownerTeam.name)} logo" aria-label="Enlarge ${esc(ownerTeam.name)} logo" role="button" tabindex="0" data-logo-caption="${esc(ownerTeam.name)}" />` : "";
     myTeamHeader.innerHTML = `
@@ -6951,7 +6961,7 @@ if (myTeamHeader) {
           </div>
         </div>
       </div>`;
-    myTeamCount.textContent = `₹${purseLeft.toLocaleString("en-IN")} left · ${squad.length} player${squad.length === 1 ? "" : "s"}`;
+    myTeamCount.textContent = `${fmtPoints(purseLeft)} left · ${squad.length} player${squad.length === 1 ? "" : "s"}`;
     myTeamPlayersEl.innerHTML = squad.length
       ? squad.map((p, i) => {
           const el = playerItem(p);
@@ -6975,7 +6985,7 @@ renderDetails("my-auction", "myAuction", myAuctView);
 const myAuctRemaining = document.getElementById("my-auction-remaining");
 if (myAuctRemaining) {
   myAuctRemaining.textContent = ownerTeam
-    ? `₹${Math.max(0, (ownerTeam.purse || ownerTeam.budget || 0) - teamSoldSum(db, ownerTeam)).toLocaleString("en-IN")}`
+    ? fmtPoints(Math.max(0, (ownerTeam.purse || ownerTeam.budget || 0) - teamSoldSum(db, ownerTeam)))
     : "—";
 }
 renderList("teams", teamItem);

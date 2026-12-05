@@ -2755,15 +2755,20 @@ function teamItem(team) {
   el.setAttribute("aria-expanded", String(isExpanded));
   el.setAttribute("aria-label", `Toggle ${teamName} squad`);
 
-  const subs = [];
-  subs.push(`Owner / Captain: ${esc(captainPlayer ? captainPlayer.name : "Not Assigned")}`);
-  if (t.email && session.role === "admin") subs.push(`✉️ ${esc(t.email)}`);
-  if (t.tournament) subs.push(`🏆 ${esc(t.tournament)}`);
-  if (t.auction) subs.push(`🔨 ${esc(t.auction)}`);
-  if (t.budget) subs.push(`Budget ₹${Number(t.budget).toLocaleString("en-IN")}`);
-  if (t.purse) subs.push(`Purse ₹${Number(t.purse).toLocaleString("en-IN")}`);
-  if (t.status) subs.push(esc(t.status));
-  subs.push(`Icon: ${esc(iconPlayer ? iconPlayer.name : "Not Assigned")}`);
+  const detailGroups = [[
+    `Owner / Captain: ${esc(captainPlayer ? captainPlayer.name : "Not Assigned")}`,
+    ...(t.email && session.role === "admin" ? [`✉️ ${esc(t.email)}`] : []),
+    `Icon: ${esc(iconPlayer ? iconPlayer.name : "Not Assigned")}`,
+  ]];
+  const tournamentDetails = [];
+  if (t.tournament) tournamentDetails.push(`🏆 ${esc(t.tournament)}`);
+  if (t.auction) tournamentDetails.push(`🔨 ${esc(t.auction)}`);
+  if (tournamentDetails.length) detailGroups.push(tournamentDetails);
+  const auctionDetails = [];
+  if (t.budget) auctionDetails.push(`Budget ₹${Number(t.budget).toLocaleString("en-IN")}`);
+  if (t.purse) auctionDetails.push(`Purse ₹${Number(t.purse).toLocaleString("en-IN")}`);
+  if (t.status) auctionDetails.push(esc(t.status));
+  if (auctionDetails.length) detailGroups.push(auctionDetails);
 
   const squadPlayers = appStateSnapshotLoading ? [] : getTeamSquad(teamName);
   const squadRank = p => playerIsCaptainOf(p, t.id) ? 0 : playerIsIconOf(p, t.id) ? 1 : 2;
@@ -2772,7 +2777,7 @@ function teamItem(team) {
     return ra - rb;
   });
 
-  if (!appStateSnapshotLoading && squadPlayers.length) subs.push(`Squad: ${squadPlayers.length}`);
+  if (!appStateSnapshotLoading && squadPlayers.length) detailGroups.push([`Squad: ${squadPlayers.length}`]);
   const initials = teamName.trim().split(/\s+/).slice(0, 2).map(part => part[0] || "").join("").toUpperCase();
   const teamLogo = t.logo
     ? `<img class="team-logo team-logo-clickable" src="${esc(t.logo)}" alt="${esc(teamName)} logo" aria-label="Enlarge ${esc(teamName)} logo" role="button" tabindex="0" data-logo-caption="${esc(teamName)}" />`
@@ -2810,7 +2815,7 @@ function teamItem(team) {
             ${t.slot ? `<span class="team-slot-chip">Slot ${esc(t.slot)}</span>` : ""}
             <span class="squad-hint" aria-hidden="true">${isExpanded ? "▲" : "▼"} squad</span>
           </div>
-          ${subs.length ? `<div class="team-details">${subs.map(sub => `<span class="team-detail">${sub}</span>`).join("")}</div>` : ""}
+          <div class="team-details">${detailGroups.map(group => `<div class="team-details-group">${group.map(detail => `<span class="team-detail">${detail}</span>`).join("")}</div>`).join("")}</div>
         </div>
       </div>
     </div>
@@ -6923,18 +6928,27 @@ if (myTeamHeader) {
     const squad = getTeamSquad(ownerTeam.name)
       .sort((a, b) => roleRank(a) - roleRank(b));
     const purseLeft = Math.max(0, (ownerTeam.purse || ownerTeam.budget || 0) - teamSoldSum(db, ownerTeam));
-    const subs = [`Owner / Captain: ${esc(captainName)}`];
-    subs.push(`Icon: ${esc(iconPlayer ? iconPlayer.name : "Not Assigned")}`);
-    if (ownerTeam.tournament) subs.push(`🏆 ${esc(ownerTeam.tournament)}`);
-    if (ownerTeam.auction) subs.push(`🔨 ${esc(ownerTeam.auction)}`);
-    subs.push(`Purse left ₹${purseLeft.toLocaleString("en-IN")}`);
-    subs.push(`Squad: ${squad.length}`);
+    const detailGroups = [[
+      `Owner / Captain: ${esc(captainName)}`,
+      `Icon: ${esc(iconPlayer ? iconPlayer.name : "Not Assigned")}`,
+    ]];
+    const tournamentDetails = [];
+    if (ownerTeam.tournament) tournamentDetails.push(`🏆 ${esc(ownerTeam.tournament)}`);
+    if (ownerTeam.auction) tournamentDetails.push(`🔨 ${esc(ownerTeam.auction)}`);
+    if (tournamentDetails.length) detailGroups.push(tournamentDetails);
+    detailGroups.push([`Purse left ₹${purseLeft.toLocaleString("en-IN")}`]);
+    detailGroups.push([`Squad: ${squad.length}`]);
     const logoSm = ownerTeam.logo ? `<img class="team-logo-sm team-logo-clickable" src="${esc(ownerTeam.logo)}" alt="${esc(ownerTeam.name)} logo" aria-label="Enlarge ${esc(ownerTeam.name)} logo" role="button" tabindex="0" data-logo-caption="${esc(ownerTeam.name)}" />` : "";
     myTeamHeader.innerHTML = `
       <div class="item">
         <div class="item-main">
-          <div class="item-title">${logoSm}${esc(ownerTeam.name)}</div>
-          <div class="item-sub">${subs.join(" · ")}</div>
+          <div class="team-header-row">
+            ${logoSm}
+            <div class="team-header-content">
+              <div class="item-title team-header-title">${esc(ownerTeam.name)}</div>
+              <div class="team-details">${detailGroups.map(group => `<div class="team-details-group">${group.map(detail => `<span class="team-detail">${detail}</span>`).join("")}</div>`).join("")}</div>
+            </div>
+          </div>
         </div>
       </div>`;
     myTeamCount.textContent = `₹${purseLeft.toLocaleString("en-IN")} left · ${squad.length} player${squad.length === 1 ? "" : "s"}`;

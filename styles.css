@@ -1266,7 +1266,7 @@ img:not(.player-photo-lightbox-image) { cursor: zoom-in; }
   display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px;
   margin-top: 2px; color: var(--muted); font-size: 14px;
 }
-.team-detail:not(:last-child)::after { content: "·"; margin-left: 4px; }
+.team-details-group { display: contents; }
 .team-name-toggle, .item.has-squad .squad-hint { cursor: pointer; }
 .team-slot-chip {
   display: inline-block; padding: 2px 7px; border: 1px solid rgba(201,151,35,.55);
@@ -1287,11 +1287,45 @@ img:not(.player-photo-lightbox-image) { cursor: zoom-in; }
   color: #fff; font-size: 1.4rem; font-weight: 900;
 }
 .item.has-squad .item-actions { align-items: center; }
-@media (max-width: 600px) {
+.my-team-header .team-header-row { gap: 0; align-items: center; }
+.my-team-header .team-details { font-size: .8rem; gap: 4px 12px; }
+@media (max-width: 700px) {
+  .item.has-squad {
+    flex-direction: row; align-items: flex-start; padding: 14px; overflow: hidden;
+  }
+  .item.has-squad .item-main { flex: 1 0 100%; min-width: 0; }
+  .team-header-row { gap: 12px; min-width: 0; }
+  .team-header-content {
+    flex: 1 1 0; min-width: 0; overflow-wrap: anywhere;
+  }
+  .team-header-content * {
+    min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere;
+  }
+  .team-header-title { min-width: 0; overflow-wrap: anywhere; }
+  .team-details { gap: 4px 14px; font-size: 13px; min-width: 0; }
+  .team-details-group {
+    display: flex; flex: 1 0 100%; flex-wrap: wrap; gap: 4px 14px;
+    min-width: 0; overflow-wrap: anywhere;
+  }
+  .team-detail { min-width: 0; overflow-wrap: anywhere; }
   .team-logo { width: 64px; height: 64px; flex-basis: 64px; }
   .team-logo-empty { font-size: 1.15rem; }
-  .item.has-squad .item-main { flex-basis: 100%; }
-  .item.has-squad .item-actions { margin-left: 76px; }
+  .team-logo-sm { width: 64px; height: 64px; flex: 0 0 64px; }
+  .item.has-squad .item-actions {
+    width: auto; margin: 8px 0 0 76px; flex: 0 1 auto;
+  }
+  .my-team-header > .item {
+    align-items: flex-start; padding: 14px; overflow: hidden;
+  }
+  .my-team-header .team-header-row { gap: 12px; min-width: 0; }
+  .my-team-header .team-header-content { flex: 1 1 0; min-width: 0; }
+  .my-team-header .team-header-title { overflow-wrap: anywhere; }
+  .my-team-header .team-details { gap: 4px 14px; font-size: 13px; }
+  .my-team-header .team-details-group {
+    display: flex; flex: 1 0 100%; flex-wrap: wrap; gap: 4px 14px; min-width: 0;
+  }
+  .player-registration-card { align-items: flex-start; padding: 14px; overflow: hidden; }
+  .player-registration-card .item-main { min-width: 0; overflow-wrap: anywhere; }
 }
 .squad-hint {
   font-size: .68rem; font-weight: 700; color: var(--muted);
@@ -1304,7 +1338,11 @@ img:not(.player-photo-lightbox-image) { cursor: zoom-in; }
   border-top: 1px dashed var(--line); padding-top: 10px;
   flex-direction: column; gap: 6px;
 }
+.team-squad.hidden, .item.expanded .team-squad.hidden {
+  height: 0; padding: 0; margin: 0; border: 0; display: none;
+}
 .item.expanded .team-squad, .item.expanded .team-squad.hidden { display: flex; }
+.item.expanded .team-squad.hidden { display: none; }
 .squad-row {
   display: flex; align-items: center; gap: 10px;
   padding: 7px 10px; border-radius: 10px; background: var(--bg);

@@ -1,3 +1,6 @@
+// Set to true to bring back the Best Icon leaderboard and everything linked to it.
+const FEATURE_BEST_ICON = false;
+
 /* KCL Wind Auction — data layer.
  * Currently persists to localStorage. To move to a real database later,
  * replace the load()/save() calls with fetch() calls to your API endpoints.
@@ -4696,9 +4699,14 @@ function tournamentPlayerRows() {
   const bowlEl = document.getElementById("bowl-table");
   const allroundEl = document.getElementById("allround-table");
   const iconEl = document.getElementById("icon-table");
+  const iconTabButton = document.querySelector('.standings-tab[data-tab="icon"]');
+  const iconSection = document.getElementById("tab-icon");
   const bracketEl = document.getElementById("playoff-bracket");
   const champEl = document.getElementById("champion-banner");
-  if (!pointsEl && !motmEl && !batEl && !bowlEl && !allroundEl && !iconEl) return;
+  if (!pointsEl && !motmEl && !batEl && !bowlEl && !allroundEl && !(FEATURE_BEST_ICON && iconEl)) return;
+  if (iconTabButton) iconTabButton.hidden = !FEATURE_BEST_ICON;
+  if (iconSection) iconSection.hidden = !FEATURE_BEST_ICON;
+  document.body.classList.toggle("best-icon-enabled", FEATURE_BEST_ICON);
 
   // Rank → route: 1 = Final, 2 = Semi-final, 3 & 4 = Qualifier
   const rankTag = i => i === 0 ? `<span class="rank-tag rank-final" title="Goes straight to the Final">Final</span>`
@@ -4881,7 +4889,7 @@ function tournamentPlayerRows() {
   }
 
   function renderIcon() {
-    if (!iconEl) return;
+    if (!FEATURE_BEST_ICON || !iconEl) return;
     const iconNames = new Set((db.players || [])
       .filter(player => playerIconTeam(player))
       .map(player => player.name));
@@ -4913,10 +4921,11 @@ function tournamentPlayerRows() {
   function render() {
     syncPlayoffs();  // admin: create/fill playoffs as soon as the league completes
     renderPoints(); renderChampion(); renderBracket();
-    renderMotm(); renderBat(); renderBowl(); renderAllround(); renderIcon();
+    renderMotm(); renderBat(); renderBowl(); renderAllround();
+    if (FEATURE_BEST_ICON) renderIcon();
   }
 
-  const TABS = ["points", "motm", "bat", "bowl", "allround", "icon"];
+  const TABS = ["points", "motm", "bat", "bowl", "allround", ...(FEATURE_BEST_ICON ? ["icon"] : [])];
   function activateTab(t) {
     if (!TABS.includes(t)) t = "points";
     document.querySelectorAll(".standings-tab").forEach(b => b.classList.toggle("active", b.dataset.tab === t));

@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://oaznjrsrkrxnsvqdrsxb.supabase.co" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <noscript><link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" /></noscript>
-  <link rel="stylesheet" href="styles.css?v=28" />
+  <link rel="stylesheet" href="styles.css?v=29" />
   <script>try{var __s=JSON.parse(localStorage.getItem("kclwind_session")||"null");if(!__s||__s.role!=="owner")document.documentElement.classList.add("no-owner-links")}catch(e){document.documentElement.classList.add("no-owner-links")}</script>
 </head>
 <body>
@@ -50,7 +50,7 @@
       <button class="standings-tab" data-tab="bat">Batsman of the Tournament</button>
       <button class="standings-tab" data-tab="bowl">Bowler of the Tournament</button>
       <button class="standings-tab" data-tab="allround">Best Allrounder</button>
-      <button class="standings-tab" data-tab="icon">Best Icon</button>
+      <button class="standings-tab" data-tab="icon" hidden>Best Icon</button>
     </div>
 
     <section id="tab-points" class="card">
@@ -81,7 +81,7 @@
       <div id="allround-table"></div>
     </section>
 
-    <section id="tab-icon" class="card hidden">
+    <section id="tab-icon" class="card hidden" hidden>
       <div class="section-head"><h2>Best Icon</h2></div>
       <div id="icon-table"></div>
     </section>
@@ -94,6 +94,6 @@
   </footer>
 
   <script src="image-lightbox.js?v=1"></script>
-  <script src="app.js?v=29"></script>
+  <script src="app.js?v=30"></script>
 </body>
 </html>

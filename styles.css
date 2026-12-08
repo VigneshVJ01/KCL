@@ -1746,12 +1746,16 @@ img:not(.player-photo-lightbox-image) { cursor: zoom-in; }
 }
 .standings-tab.active { background: var(--red); color: #fff; border-color: var(--red); }
 .standings-table { width: 100%; min-width: 560px; }
-#points-table, #bat-table, #bowl-table, #allround-table, #icon-table {
+#points-table, #bat-table, #bowl-table, #allround-table {
   max-width: 100%; min-width: 0; overflow-x: auto; -webkit-overflow-scrolling: touch;
 }
-#bat-table, #bowl-table, #allround-table, #icon-table { overflow-x: auto; }
+#bat-table, #bowl-table, #allround-table { overflow-x: auto; }
+body.best-icon-enabled #icon-table {
+  max-width: 100%; min-width: 0; overflow-x: auto; -webkit-overflow-scrolling: touch;
+}
 .standings-table td:first-child { color: var(--muted); font-weight: 700; }
-#bat-table td:nth-child(2), #bowl-table td:nth-child(2), #allround-table td:nth-child(2), #icon-table td:nth-child(2) { color: var(--ink); }
+#bat-table td:nth-child(2), #bowl-table td:nth-child(2), #allround-table td:nth-child(2) { color: var(--ink); }
+body.best-icon-enabled #icon-table td:nth-child(2) { color: var(--ink); }
 .cap-c {
   display: inline-block; width: 16px; height: 16px; line-height: 16px;
   text-align: center; background: var(--navy); color: #fff;
@@ -2783,8 +2787,11 @@ tr.rank-3 td, tr.rank-4 td { background: rgba(109,63,224,.08); }
   #points-table .standings-table,
   #bat-table .standings-table,
   #bowl-table .standings-table,
-  #allround-table .standings-table,
-  #icon-table .standings-table {
+  #allround-table .standings-table {
+    width: max-content;
+    min-width: 560px;
+  }
+  body.best-icon-enabled #icon-table .standings-table {
     width: max-content;
     min-width: 560px;
   }
@@ -2792,15 +2799,22 @@ tr.rank-3 td, tr.rank-4 td { background: rgba(109,63,224,.08); }
   #points-table th:nth-child(2), #points-table td:nth-child(2),
   #bat-table th:first-child, #bat-table td:first-child,
   #bowl-table th:first-child, #bowl-table td:first-child,
-  #allround-table th:first-child, #allround-table td:first-child,
-  #icon-table th:first-child, #icon-table td:first-child {
+  #allround-table th:first-child, #allround-table td:first-child {
+    position: sticky;
+    left: 0;
+    z-index: 2;
+    background: #fff;
+  }
+  body.best-icon-enabled #icon-table th:first-child,
+  body.best-icon-enabled #icon-table td:first-child {
     position: sticky;
     left: 0;
     z-index: 2;
     background: #fff;
   }
   #points-table th:nth-child(2), #bat-table th:first-child, #bowl-table th:first-child,
-  #allround-table th:first-child, #icon-table th:first-child { z-index: 3; }
+  #allround-table th:first-child { z-index: 3; }
+  body.best-icon-enabled #icon-table th:first-child { z-index: 3; }
 
   #scorecard, #live-scorecard { width: 100%; min-width: 0; }
   .match-header, .match-teams { overflow-wrap: anywhere; }

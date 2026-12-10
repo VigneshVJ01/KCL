@@ -3105,6 +3105,52 @@ function renderSquadPanel(data) {
   if (aoSquadCount) aoSquadCount.textContent = `Players: ${rows.length}`;
 }
 
+function renderViewerSquadFromData(data, teamId) {
+  const teamSelect = document.getElementById("ao-squad-team");
+  const squadBody = document.getElementById("ao-squad-body");
+  const squadPurse = document.getElementById("ao-squad-purse");
+  const squadCount = document.getElementById("ao-squad-count");
+  if (!teamSelect || !squadBody) return;
+  const teams = Array.isArray(data?.teams)
+    ? data.teams.filter(team => team && typeof team === "object" && team.id != null)
+    : [];
+  teamSelect.innerHTML = teams.map(team =>
+    `<option value="${esc(team.id)}">${esc(team.name)}</option>`).join("");
+  teamSelect.value = teamId == null ? "" : String(teamId);
+  const team = teams.find(item => String(item.id) === String(teamSelect.value));
+  if (!team) {
+    squadBody.innerHTML = "";
+    if (squadPurse) squadPurse.textContent = "";
+    if (squadCount) squadCount.textContent = "";
+    return;
+  }
+  const rows = getTeamSquad(team.name, data)
+    .sort((a, b) => {
+      const rank = player => playerIsCaptainOf(player, team.id) ? 0
+        : playerIsIconOf(player, team.id) ? 1 : 2;
+      return rank(a) - rank(b);
+    })
+    .map(player => {
+      const type = playerIsCaptainOf(player, team.id) ? "Captain"
+        : playerIsIconOf(player, team.id) ? "Icon" : "Player";
+      return {
+        name: player.name,
+        type,
+        price: type === "Player" ? fmtPoints(player.soldPrice || 0) : "Nil",
+      };
+    });
+  squadBody.innerHTML = rows.length
+    ? rows.map((row, index) => `<tr>
+        <td>${index + 1}</td>
+        <td>${esc(row.name)}</td>
+        <td class="squad-type">${row.type}</td>
+        <td>${row.price}</td>
+      </tr>`).join("")
+    : `<tr><td colspan="4" class="squad-empty">No squad yet</td></tr>`;
+  if (squadPurse) squadPurse.textContent = `Remaining Points: ${fmtPoints(remainingPurse(data, team))}`;
+  if (squadCount) squadCount.textContent = `Players: ${rows.length}`;
+}
+
 function donePlayerIds() {
   return [...(db.auction.soldPlayers || []), ...(db.auction.unsoldPlayers || [])];
 }
@@ -3444,7 +3490,7 @@ if (overlay) {
     }
   });
 
-  aoSquadTeam?.addEventListener("change", () => {
+  if (aoSquadTeam && aoSoldBtn && session.role === "admin") aoSquadTeam.addEventListener("change", () => {
     squadTeamName = aoSquadTeam.value;
     renderSquadPanel(db);
     publishLiveAuctionState();
@@ -3481,15 +3527,13 @@ function initViewerStage() {
   const vDetails = document.getElementById("ao-details");
   const vCounter = document.getElementById("ao-counter");
   const vSquadTeam = document.getElementById("ao-squad-team");
-  const vSquadBody = document.getElementById("ao-squad-body");
-  const vSquadPurse = document.getElementById("ao-squad-purse");
-  const vSquadCount = document.getElementById("ao-squad-count");
   const vExit = document.getElementById("ao-exit");
   const vRejoin = document.getElementById("ao-rejoin");
   const vEnter = document.getElementById("enter-auction");
   const vSyncStatus = document.getElementById("live-auction-sync-status");
   const vEnded = document.getElementById("auction-ended-screen");
   const vEndedCount = document.getElementById("auction-ended-count");
+  const vEndedTitle = document.getElementById("auction-ended-title");
   const viewerOpenedAt = Date.now();
   let lastPlayerId = null, lastEventTs = 0, firstState = true, firstEventsState = true;
   const shownEventIds = new Set();
@@ -3502,7 +3546,6 @@ function initViewerStage() {
     initialReadComplete: liveAuctionStatusInitialReadComplete,
     readable: liveAuctionRowReadable,
   };
-  let lastAuctionStartedAt = 0;
   let lastResetEventTs = 0;
   let photoRequestGeneration = 0;
   const photoCache = new Map();
@@ -3510,6 +3553,10 @@ function initViewerStage() {
   const missingPlayerFetches = new Set();
   let viewerExited = false;
   let viewerJoined = false;
+  let viewerTeamInitialized = false;
+  let viewerTeamManuallySelected = false;
+  let viewerSelectedTeamId = "";
+  let lastViewerSoldEventKey = "";
 
   const nav = document.querySelector(".site-header");
   const updateNavHeight = () => {
@@ -3534,6 +3581,11 @@ function initViewerStage() {
     viewerExited = false;
     vRejoin.classList.add("hidden");
     renderCurrentState();
+  });
+  vSquadTeam?.addEventListener("change", () => {
+    viewerTeamManuallySelected = true;
+    viewerSelectedTeamId = vSquadTeam.value;
+    if (currentLiveState) renderSquadFromStatus(currentLiveState);
   });
 
   function showMsg(text, type) {
@@ -3619,7 +3671,11 @@ function initViewerStage() {
 
   function showEnded(state) {
     const sold = Number(state?.counts?.sold) || 0;
-    if (vEndedCount) vEndedCount.textContent = `${sold} player${sold === 1 ? "" : "s"} sold`;
+    const ended = state?.ended === true;
+    if (vEndedTitle) vEndedTitle.textContent = ended ? "Auction has ended" : "Auction is not live yet";
+    if (vEndedCount) {
+      vEndedCount.textContent = ended ? `${sold} player${sold === 1 ? "" : "s"} sold` : "Check back when the auction starts.";
+    }
     vEnded?.classList.remove("hidden");
     vOverlay.classList.add("hidden");
     vExit?.classList.add("hidden");
@@ -3638,13 +3694,6 @@ function initViewerStage() {
     }
     vSyncStatus.textContent = metadata?.initialReadComplete ? "Reconnecting..." : "Connecting...";
     vSyncStatus.classList.remove("hidden");
-  }
-
-  function isFreshAuctionEnd(state, metadata) {
-    if (!metadata?.readable || !state || state.ended !== true || state.live === true) return false;
-    const rowTimestamp = Number(state.ts) || 0;
-    const startedAt = Math.max(lastAuctionStartedAt, Number(state.startedAt) || 0);
-    return rowTimestamp > viewerOpenedAt || (startedAt > 0 && rowTimestamp > startedAt);
   }
 
   function showPhotoPlaceholder(player) {
@@ -3770,36 +3819,41 @@ function initViewerStage() {
   }
 
   function renderSquadFromStatus(state) {
-    const teams = Array.isArray(state.teams) ? state.teams : [];
-    const team = teams.find(item => String(item.id) === String(state.teamId));
-    if (vSquadTeam) {
-      vSquadTeam.innerHTML = teams.map(item =>
-        `<option value="${esc(item.id)}">${esc(item.name)}</option>`).join("");
-      vSquadTeam.value = team ? String(team.id) : "";
-      vSquadTeam.disabled = true;
+    const statusTeams = Array.isArray(state.teams)
+      ? state.teams.filter(team => team && typeof team === "object" && team.id != null)
+      : [];
+    const dbTeams = Array.isArray(db.teams)
+      ? db.teams.filter(team => team && typeof team === "object" && team.id != null)
+      : [];
+    const teams = dbTeams.length ? dbTeams : statusTeams;
+    const squadData = dbTeams.length ? db : { ...db, teams };
+    const soldEvent = state.lastEvent?.type === "sold" ? state.lastEvent : null;
+    const soldEventKey = soldEvent ? liveAuctionEventKey(soldEvent) : "";
+
+    if (!viewerTeamInitialized) {
+      viewerSelectedTeamId = state.teamId == null ? "" : String(state.teamId);
+      viewerTeamInitialized = true;
+      lastViewerSoldEventKey = soldEventKey;
+    } else if (!viewerTeamManuallySelected && soldEventKey &&
+        soldEventKey !== lastViewerSoldEventKey) {
+      const purchasedTeam = teams.find(team =>
+        String(team.name) === String(soldEvent.team));
+      if (purchasedTeam) viewerSelectedTeamId = String(purchasedTeam.id);
+      lastViewerSoldEventKey = soldEventKey;
     }
-    const rows = Array.isArray(state.squad) ? state.squad : [];
-    if (vSquadBody) {
-      vSquadBody.innerHTML = rows.length
-        ? rows.map((row, index) => `<tr>
-            <td>${index + 1}</td>
-            <td>${esc(row.name)}</td>
-            <td class="squad-type">${esc(row.type)}</td>
-            <td>${row.price === "Nil" ? "Nil" : fmtPoints(row.price)}</td>
-          </tr>`).join("")
-        : `<tr><td colspan="4" class="squad-empty">No squad yet</td></tr>`;
+
+    if (!teams.some(team => String(team.id) === viewerSelectedTeamId)) {
+      const defaultTeam = teams.find(team => String(team.id) === String(state.teamId));
+      viewerSelectedTeamId = defaultTeam ? String(defaultTeam.id)
+        : teams.length ? String(teams[0].id) : "";
     }
-    if (vSquadPurse) {
-      vSquadPurse.textContent = team
-        ? `Remaining Points: ${fmtPoints(state.remainingPurse)}`
-        : "";
-    }
-    if (vSquadCount) {
-      vSquadCount.textContent = team
-        ? `Players: ${Number(state.playersCount) || rows.length}`
-        : "";
-    }
+    if (vSquadTeam) vSquadTeam.disabled = false;
+    renderViewerSquadFromData(squadData, viewerSelectedTeamId);
   }
+
+  window.__renderLiveAuctionSquad = () => {
+    if (viewerJoined && currentLiveState) renderSquadFromStatus(currentLiveState);
+  };
 
   function renderPlayerFromStatus(state) {
     const player = state.player && String(state.player.id) === String(state.stagePlayerId)
@@ -3848,21 +3902,10 @@ function initViewerStage() {
     if (isAuctionLive()) {
       updateSyncStatus(metadata);
       vEnded?.classList.add("hidden");
-    } else if (isFreshAuctionEnd(state, metadata)) {
+      if (!viewerExited) viewerJoined = true;
+    } else {
       updateSyncStatus(metadata);
       showEnded(state);
-      return;
-    } else {
-      updateSyncStatus(metadata, state.ended === true);
-      if (state.ended === true) return;
-      vEnded?.classList.add("hidden");
-      vOverlay.classList.add("hidden");
-      vExit?.classList.add("hidden");
-      vEnter?.classList.add("hidden");
-      vRejoin?.classList.add("hidden");
-      viewerJoined = false;
-      viewerExited = false;
-      clearPlayer();
       return;
     }
     const inStage = viewerJoined && !viewerExited;
@@ -3893,11 +3936,6 @@ function initViewerStage() {
     if (state?.live === true && wasOnEndedScreen) {
       viewerJoined = true;
       viewerExited = false;
-    }
-    if (state?.live === true) {
-      const startedAt = Number(state.startedAt) ||
-        (state.lastEvent?.type === "reset" ? Number(state.lastEvent.ts) || 0 : 0);
-      lastAuctionStartedAt = Math.max(lastAuctionStartedAt, startedAt);
     }
     if (state?.live === true && state.lastEvent?.type === "reset" &&
         state.lastEvent.ts && state.lastEvent.ts !== lastResetEventTs) {
@@ -6217,6 +6255,7 @@ function applyRemoteData(data, source = "remote") {
   window.__renderStandings?.();
   window.__renderTournamentCards?.();
   window.__renderRegistrationSettings?.();
+  window.__renderLiveAuctionSquad?.();
 }
 function startLiveSync() {
   if (sbClient) {
@@ -7048,7 +7087,7 @@ async function boot() {
   paintUI();
 
   // Admin landing mid-auction → open the live stage once on page load
-  if (db.auction.live && session.role === "admin") openAuctionStage();
+  if (db.auction.live && session.role === "admin" && aoSoldBtn) openAuctionStage();
 }
 
 boot();

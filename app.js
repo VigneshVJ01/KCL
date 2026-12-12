@@ -438,6 +438,38 @@ function stopLiveAuctionKeepalive() {
   liveAuctionKeepaliveTimer = null;
 }
 
+function buildLiveAuctionSquads() {
+  const squads = {};
+  (Array.isArray(db.teams) ? db.teams : []).forEach(team => {
+    if (!team || team.id == null) return;
+    const teamId = String(team.id);
+    const rows = getTeamSquad(team.name)
+      .slice()
+      .sort((a, b) => {
+        const rank = player => playerIsCaptainOf(player, team.id) ? 0
+          : playerIsIconOf(player, team.id) ? 1 : 2;
+        return rank(a) - rank(b);
+      })
+      .map(player => {
+        const type = playerIsCaptainOf(player, team.id) ? "captain"
+          : playerIsIconOf(player, team.id) ? "icon" : "player";
+        return {
+          id: player.id,
+          name: player.name || "",
+          type,
+          price: type === "player" ? (Number(player.soldPrice) || 0) : 0,
+        };
+      });
+    squads[teamId] = {
+      name: team.name || "",
+      remaining: remainingPurse(db, team),
+      count: rows.length,
+      rows,
+    };
+  });
+  return squads;
+}
+
 function publishLiveAuctionState({ resetRevision = false, ended = false } = {}) {
   const writeOptions = { resetRevision, ended };
   const auctionEvent = db.auction.lastEvent || {};
@@ -445,17 +477,15 @@ function publishLiveAuctionState({ resetRevision = false, ended = false } = {}) 
     db.teams.find(team => team.name === auctionEvent.team) || db.teams[0] || null;
   const currentPlayer = (db.players || []).find(player =>
     String(player.id) === String(db.auction.stagePlayerId));
-  const squad = selectedTeam
-    ? getTeamSquad(selectedTeam.name).sort((a, b) => {
-        const rank = player => playerIsCaptainOf(player, selectedTeam.id) ? 0
-          : playerIsIconOf(player, selectedTeam.id) ? 1 : 2;
-        return rank(a) - rank(b);
-      }).map(player => ({
-        name: player.name,
-        type: playerIsCaptainOf(player, selectedTeam.id) ? "Captain"
-          : playerIsIconOf(player, selectedTeam.id) ? "Icon" : "Player",
-        price: playerIsCaptainOf(player, selectedTeam.id) || playerIsIconOf(player, selectedTeam.id)
-          ? "Nil" : fmtPoints(player.soldPrice || 0),
+  const squads = buildLiveAuctionSquads();
+  const selectedSquadEntry = selectedTeam && selectedTeam.id != null
+    ? squads[String(selectedTeam.id)]
+    : null;
+  const squad = selectedSquadEntry
+    ? selectedSquadEntry.rows.map(row => ({
+        name: row.name,
+        type: row.type === "captain" ? "Captain" : row.type === "icon" ? "Icon" : "Player",
+        price: row.type === "player" ? fmtPoints(row.price || 0) : "Nil",
       }))
     : [];
   const events = resetRevision ? [] : [...liveAuctionEvents];
@@ -506,9 +536,10 @@ function publishLiveAuctionState({ resetRevision = false, ended = false } = {}) 
     events: liveAuctionEvents,
     teams: (db.teams || []).map(team => ({ id: team.id, name: team.name || "" })),
     teamId: selectedTeam ? selectedTeam.id ?? null : null,
+    squads,
     squad,
-    remainingPurse: selectedTeam ? remainingPurse(db, selectedTeam) : 0,
-    playersCount: squad.length,
+    remainingPurse: selectedSquadEntry ? selectedSquadEntry.remaining : (selectedTeam ? remainingPurse(db, selectedTeam) : 0),
+    playersCount: selectedSquadEntry ? selectedSquadEntry.count : squad.length,
     ts: Date.now(),
   };
 
@@ -2237,10 +2268,188 @@ function bindDetailSection(section, dbKey, fields) {
 
 /* ---------- Generic list sections (teams, players, links) ---------- */
 
+const PLAYER_THUMB_SIZE = 96;
+const PLAYER_THUMB_QUALITY = 0.7;
+const PLAYER_THUMB_STORAGE_PREFIX = "kcl_thumb96_v1_";
+const playerThumbMemoryCache = new Map();
+const playerThumbQueue = new Map();
+let playerThumbBatchScheduled = false;
+let playerThumbCanvas = null;
+
+function playerInitials(name) {
+  const words = String(name || "").trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return "?";
+  if (words.length > 1) return `${words[0][0]}${words[words.length - 1][0]}`.toUpperCase();
+  return words[0].slice(0, 2).toUpperCase();
+}
+
+function playerPhotoSignature(photo) {
+  const src = String(photo || "");
+  if (!src) return "";
+  return `${src.length}:${src.slice(0, 32)}:${src.slice(-32)}`;
+}
+
+function findPlayerById(playerId) {
+  if (playerId == null) return null;
+  const key = String(playerId);
+  return (Array.isArray(db.players) ? db.players : []).find(p => p && String(p.id) === key) || null;
+}
+
+function getCachedPlayerThumbnail(playerId, photo) {
+  if (playerId == null) return "";
+  const key = String(playerId);
+  const hasExplicitPhoto = photo !== undefined;
+  const expectedSig = hasExplicitPhoto ? playerPhotoSignature(photo) : "";
+  if (hasExplicitPhoto && !expectedSig) return "";
+
+  const mem = playerThumbMemoryCache.get(key);
+  if (mem && (!hasExplicitPhoto || mem.sig === expectedSig)) {
+    return mem.url || "";
+  }
+  try {
+    const raw = sessionStorage.getItem(PLAYER_THUMB_STORAGE_PREFIX + key);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.u === "string" && parsed.u &&
+          (!hasExplicitPhoto || parsed.s === expectedSig)) {
+        playerThumbMemoryCache.set(key, { sig: String(parsed.s || ""), url: parsed.u });
+        return parsed.u;
+      }
+    }
+  } catch {}
+  return "";
+}
+
+function savePlayerThumbnail(playerId, sig, url) {
+  if (playerId == null || !url) return;
+  const key = String(playerId);
+  playerThumbMemoryCache.set(key, { sig, url });
+  try {
+    sessionStorage.setItem(PLAYER_THUMB_STORAGE_PREFIX + key, JSON.stringify({ s: sig, u: url }));
+  } catch {}
+}
+
+function generateSquareThumbnail(photo) {
+  return new Promise(resolve => {
+    if (!photo) { resolve(""); return; }
+    const img = new Image();
+    if (!/^data:/i.test(photo) && !/^blob:/i.test(photo)) img.crossOrigin = "anonymous";
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || img.width;
+        const h = img.naturalHeight || img.height;
+        if (!w || !h) { resolve(""); return; }
+        if (!playerThumbCanvas) {
+          playerThumbCanvas = document.createElement("canvas");
+          playerThumbCanvas.width = PLAYER_THUMB_SIZE;
+          playerThumbCanvas.height = PLAYER_THUMB_SIZE;
+        }
+        const ctx = playerThumbCanvas.getContext("2d");
+        if (!ctx) { resolve(""); return; }
+        const side = Math.min(w, h);
+        const sx = Math.max(0, Math.round((w - side) / 2));
+        const sy = 0;
+        ctx.clearRect(0, 0, PLAYER_THUMB_SIZE, PLAYER_THUMB_SIZE);
+        ctx.drawImage(img, sx, sy, side, side, 0, 0, PLAYER_THUMB_SIZE, PLAYER_THUMB_SIZE);
+        resolve(playerThumbCanvas.toDataURL("image/jpeg", PLAYER_THUMB_QUALITY));
+      } catch {
+        resolve("");
+      }
+    };
+    img.onerror = () => resolve("");
+    img.src = photo;
+  });
+}
+
+function upgradeMountedPlayerThumbnails(playerId, thumbUrl) {
+  if (playerId == null || !thumbUrl) return;
+  const targetId = String(playerId);
+  document.querySelectorAll("[data-thumb-player-id]").forEach(node => {
+    if (node.getAttribute("data-thumb-player-id") !== targetId) return;
+    const img = document.createElement("img");
+    img.className = node.getAttribute("data-thumb-class") || "player-thumb";
+    img.src = thumbUrl;
+    img.alt = node.getAttribute("data-thumb-alt") || "Player";
+    const size = Number(node.getAttribute("data-thumb-size")) || 64;
+    img.width = size;
+    img.height = size;
+    img.loading = "lazy";
+    img.decoding = "async";
+    if (node.getAttribute("data-thumb-clickable") === "true") {
+      img.setAttribute("role", "button");
+      img.setAttribute("tabindex", "0");
+    }
+    node.replaceWith(img);
+  });
+}
+
+function schedulePlayerThumbnailBatch() {
+  if (playerThumbBatchScheduled || !playerThumbQueue.size) return;
+  playerThumbBatchScheduled = true;
+  const schedule = typeof window.requestIdleCallback === "function"
+    ? cb => window.requestIdleCallback(cb, { timeout: 120 })
+    : cb => window.requestAnimationFrame(cb);
+  schedule(() => {
+    playerThumbBatchScheduled = false;
+    const batch = [];
+    for (const [key, item] of playerThumbQueue) {
+      playerThumbQueue.delete(key);
+      batch.push(item);
+      if (batch.length >= 3) break;
+    }
+    if (!batch.length) return;
+    Promise.all(batch.map(async item => {
+      const url = await generateSquareThumbnail(item.photo);
+      if (url) {
+        savePlayerThumbnail(item.id, item.sig, url);
+        upgradeMountedPlayerThumbnails(item.id, url);
+      }
+    })).finally(() => {
+      if (playerThumbQueue.size) schedulePlayerThumbnailBatch();
+    });
+  });
+}
+
+function enqueuePlayerThumbnail(playerId, photo) {
+  if (playerId == null || !photo) return;
+  const key = String(playerId);
+  const sig = playerPhotoSignature(photo);
+  if (!sig) return;
+  if (getCachedPlayerThumbnail(key, photo)) return;
+  const existing = playerThumbQueue.get(key);
+  if (existing && existing.sig === sig) return;
+  playerThumbQueue.set(key, { id: key, photo, sig });
+  schedulePlayerThumbnailBatch();
+}
+
+function renderPlayerThumbHtml(playerId, photo, playerName, { className = "player-thumb", size = 64, clickable = true } = {}) {
+  const cached = getCachedPlayerThumbnail(playerId, photo);
+  if (cached) {
+    return `<img class="${esc(className)}" src="${esc(cached)}" alt="${esc(playerName || "Player")}" width="${size}" height="${size}" loading="lazy" decoding="async"${clickable ? ' role="button" tabindex="0"' : ""} />`;
+  }
+  const hasPhoto = typeof photo === "string" && !!photo;
+  if (hasPhoto && playerId != null) enqueuePlayerThumbnail(playerId, photo);
+  const pendingAttrs = playerId != null && (hasPhoto || photo === undefined)
+    ? ` data-thumb-player-id="${esc(String(playerId))}" data-thumb-class="${esc(className)}" data-thumb-size="${size}" data-thumb-alt="${esc(playerName || "Player")}"${clickable ? ' data-thumb-clickable="true"' : ""}`
+    : "";
+  return `<div class="${esc(className)} player-thumb-empty" aria-hidden="true"${pendingAttrs}>${esc(playerInitials(playerName))}</div>`;
+}
+
+function refreshMountedThumbnailsFromDB() {
+  document.querySelectorAll("[data-thumb-player-id]").forEach(node => {
+    const id = node.getAttribute("data-thumb-player-id");
+    if (!id) return;
+    const player = findPlayerById(id);
+    if (!player?.photo) return;
+    const cached = getCachedPlayerThumbnail(id, player.photo);
+    if (cached) upgradeMountedPlayerThumbnails(id, cached);
+    else enqueuePlayerThumbnail(id, player.photo);
+  });
+}
+
 function renderList(key, renderItem, filter) {
   const list = document.getElementById(`${key}-list`);
   if (!list) return;
-  list.innerHTML = "";
   const sourceItems = filter ? db[key].filter(filter) : db[key];
   const items = key === "players"
     ? sourceItems.map((item, index) => ({
@@ -2256,6 +2465,34 @@ function renderList(key, renderItem, filter) {
     list.innerHTML = `<div class="empty-state">Nothing added yet — click "+ Add" to get started.</div>`;
     return;
   }
+  if (key === "teams" && !filter && list.querySelector(".item.has-squad[data-team-id]")) {
+    const existingById = new Map();
+    Array.from(list.children).forEach(child => {
+      if (child instanceof Element && child.matches(".item.has-squad[data-team-id]")) {
+        existingById.set(String(child.dataset.teamId || ""), child);
+      }
+    });
+    const nextNodes = items.map(team => {
+      const teamId = String(team?.id ?? "");
+      const existing = existingById.get(teamId);
+      if (existing) {
+        const squadSource = getTeamSquadSource(team);
+        const nextSig = teamCardSignature(team, squadSource);
+        if (existing.dataset.teamSig === nextSig) return existing;
+      }
+      return renderItem(team);
+    });
+    const sameOrderAndNodes = nextNodes.length === list.children.length &&
+      nextNodes.every((node, idx) => node === list.children[idx]);
+    if (!sameOrderAndNodes) {
+      const fragment = document.createDocumentFragment();
+      nextNodes.forEach(node => fragment.appendChild(node));
+      list.replaceChildren(fragment);
+    }
+    applyPermissions();
+    return;
+  }
+  list.innerHTML = "";
   items.forEach(item => list.appendChild(renderItem(item)));
   applyPermissions();
 }
@@ -2274,8 +2511,19 @@ function toggleTeamSquad(target, list) {
 
   const teamId = String(card.dataset.teamId || "");
   const isOpen = !card.classList.contains("expanded");
-  if (isOpen) expandedTeamIds.add(teamId);
-  else expandedTeamIds.delete(teamId);
+  if (isOpen) {
+    expandedTeamIds.add(teamId);
+    if (squad.dataset.squadRendered !== "true") {
+      const team = (Array.isArray(db.teams) ? db.teams : []).find(t => String(t?.id ?? "") === teamId);
+      if (team) {
+        const squadSource = getTeamSquadSource(team);
+        squad.innerHTML = buildTeamSquadInnerHtml(team, squadSource);
+        squad.dataset.squadRendered = squadSource.pending ? "false" : "true";
+      }
+    }
+  } else {
+    expandedTeamIds.delete(teamId);
+  }
   card.classList.toggle("expanded", isOpen);
   squad.classList.toggle("hidden", !isOpen);
   card.setAttribute("aria-expanded", String(isOpen));
@@ -2754,6 +3002,109 @@ function bindListSection(key, fields, renderItem, filter) {
 
 /* ---------- Renderers ---------- */
 
+function getTeamSquadSource(team) {
+  const t = team && typeof team === "object" ? team : {};
+  const teamName = String(t.name || "");
+  const teamId = String(t.id ?? "");
+  const liveSquads = isAuctionLive() && liveAuctionRowReadable &&
+    liveAuctionRow?.squads && typeof liveAuctionRow.squads === "object" && !Array.isArray(liveAuctionRow.squads)
+    ? liveAuctionRow.squads
+    : null;
+  if (liveSquads && Object.prototype.hasOwnProperty.call(liveSquads, teamId)) {
+    const entry = liveSquads[teamId];
+    const entryRows = Array.isArray(entry?.rows) ? entry.rows : [];
+    const rows = entryRows.map(row => {
+      const dbPlayer = findPlayerById(row?.id);
+      const rowType = String(row?.type || "player").toLowerCase();
+      return {
+        id: row?.id ?? dbPlayer?.id ?? "",
+        name: String(row?.name || dbPlayer?.name || ""),
+        photo: dbPlayer ? (dbPlayer.photo || "") : undefined,
+        role: dbPlayer?.role || (rowType === "captain" ? "Captain" : rowType === "icon" ? "Icon" : "Player"),
+        isCaptain: rowType === "captain" || (dbPlayer ? playerIsCaptainOf(dbPlayer, t.id) : false),
+        isIcon: rowType === "icon" || (dbPlayer ? playerIsIconOf(dbPlayer, t.id) : false),
+        price: rowType === "captain" || rowType === "icon" ? 0 : (Number(row?.price) || 0),
+      };
+    });
+    const count = entry && Number.isFinite(Number(entry.count)) ? Number(entry.count) : rows.length;
+    return { pending: false, fromLive: true, count, rows };
+  }
+
+  const hasCachedPlayers = Array.isArray(db.players) && db.players.length > 0;
+  if (appStateSnapshotLoading && !hasCachedPlayers) {
+    return { pending: true, fromLive: false, count: 0, rows: [] };
+  }
+  const squadRank = p => playerIsCaptainOf(p, t.id) ? 0 : playerIsIconOf(p, t.id) ? 1 : 2;
+  const rows = getTeamSquad(teamName)
+    .slice()
+    .sort((a, b) => squadRank(a) - squadRank(b))
+    .map(p => ({
+      id: p.id,
+      name: p.name || "",
+      photo: p.photo || "",
+      role: p.role || "Player",
+      isCaptain: playerIsCaptainOf(p, t.id),
+      isIcon: playerIsIconOf(p, t.id),
+      price: Number(p.soldPrice) || 0,
+    }));
+  return { pending: false, fromLive: false, count: rows.length, rows };
+}
+
+function teamCardSignature(team, squadSource) {
+  const t = team && typeof team === "object" ? team : {};
+  const captainPlayer = teamCaptainPlayer(t);
+  const iconPlayer = teamIconPlayer(t);
+  const rowsSig = (squadSource?.rows || [])
+    .map(r => `${r.id}:${r.name}:${r.isCaptain ? 1 : 0}:${r.isIcon ? 1 : 0}:${r.price}:${r.role}:${playerPhotoSignature(r.photo)}`)
+    .join("|");
+  return [
+    String(t.id ?? ""),
+    String(t.name || ""),
+    String(t.slot || ""),
+    String(t.email || ""),
+    String(t.tournament || ""),
+    String(t.auction || ""),
+    String(t.budget || 0),
+    String(t.purse || 0),
+    String(t.status || ""),
+    playerPhotoSignature(t.logo),
+    String(captainPlayer?.name || ""),
+    String(iconPlayer?.name || ""),
+    squadSource?.pending ? "P" : "R",
+    String(squadSource?.count ?? 0),
+    rowsSig,
+  ].join("::");
+}
+
+function buildTeamSquadInnerHtml(team, squadSource) {
+  const teamName = String(team?.name || "");
+  if (squadSource.pending) {
+    return `<div class="squad-empty" role="status">Loading squad...</div>`;
+  }
+  if (!squadSource.rows.length) {
+    return `<div class="squad-empty">No players in this squad yet.</div>`;
+  }
+  return squadSource.rows.map((r, index) => {
+    const tags = [
+      r.isCaptain && `<span class="role-tag role-captain" title="Captain: ${esc(teamName)}">C</span>`,
+      r.isIcon && `<span class="role-tag role-icon" title="Icon: ${esc(teamName)}">I</span>`,
+    ].filter(Boolean).join("");
+    const thumbHtml = renderPlayerThumbHtml(r.id, r.photo, r.name, {
+      className: "player-thumb",
+      size: 64,
+      clickable: true,
+    });
+    return `
+      <div class="squad-row">
+        <span class="squad-number">${index + 1}.</span>
+        ${thumbHtml}
+        <span class="squad-name">${esc(r.name)}${tags}</span>
+        <span class="badge">${esc(r.role || "Player")}</span>
+        <span class="squad-price">${fmtPoints(r.price)}</span>
+      </div>`;
+  }).join("");
+}
+
 function teamItem(team) {
   const t = team && typeof team === "object" ? team : {};
   const teamName = String(t.name || "");
@@ -2761,9 +3112,11 @@ function teamItem(team) {
   const captainPlayer = teamCaptainPlayer(t);
   const iconPlayer = teamIconPlayer(t);
   const isExpanded = expandedTeamIds.has(teamId);
+  const squadSource = getTeamSquadSource(t);
   const el = document.createElement("div");
   el.className = `item has-squad${isExpanded ? " expanded" : ""}`;
   el.setAttribute("data-team-id", teamId);
+  el.dataset.teamSig = teamCardSignature(t, squadSource);
   el.setAttribute("role", "button");
   el.setAttribute("tabindex", "0");
   el.setAttribute("aria-expanded", String(isExpanded));
@@ -2784,40 +3137,14 @@ function teamItem(team) {
   if (t.status) auctionDetails.push(esc(t.status));
   if (auctionDetails.length) detailGroups.push(auctionDetails);
 
-  const squadPlayers = appStateSnapshotLoading ? [] : getTeamSquad(teamName);
-  const squadRank = p => playerIsCaptainOf(p, t.id) ? 0 : playerIsIconOf(p, t.id) ? 1 : 2;
-  squadPlayers.sort((a, b) => {
-    const ra = squadRank(a), rb = squadRank(b);
-    return ra - rb;
-  });
-
-  if (!appStateSnapshotLoading && squadPlayers.length) detailGroups.push([`Squad: ${squadPlayers.length}`]);
+  if (!squadSource.pending && squadSource.count > 0) detailGroups.push([`Squad: ${squadSource.count}`]);
   const initials = teamName.trim().split(/\s+/).slice(0, 2).map(part => part[0] || "").join("").toUpperCase();
   const teamLogo = t.logo
     ? `<img class="team-logo team-logo-clickable" src="${esc(t.logo)}" alt="${esc(teamName)} logo" aria-label="Enlarge ${esc(teamName)} logo" role="button" tabindex="0" data-logo-caption="${esc(teamName)}" />`
     : `<div class="team-logo team-logo-empty" aria-hidden="true">${esc(initials || "?")}</div>`;
 
-  const squadHtml = appStateSnapshotLoading
-    ? `<div class="squad-empty" role="status">Loading squad...</div>`
-    : squadPlayers.length
-    ? squadPlayers.map((p, index) => {
-        const tags = [
-          playerIsCaptainOf(p, t.id) && `<span class="role-tag role-captain" title="Captain: ${esc(teamName)}">C</span>`,
-          playerIsIconOf(p, t.id) && `<span class="role-tag role-icon" title="Icon: ${esc(teamName)}">I</span>`,
-        ].filter(Boolean).join("");
-        const priceVal = Number(p.soldPrice) || 0;
-        return `
-        <div class="squad-row">
-          <span class="squad-number">${index + 1}.</span>
-          ${p.photo
-            ? `<img class="player-thumb" src="${p.photo}" alt="${esc(p.name)}" role="button" tabindex="0" />`
-            : `<div class="player-thumb player-thumb-empty">🏏</div>`}
-          <span class="squad-name">${esc(p.name)}${tags}</span>
-          <span class="badge">${esc(p.role || "Player")}</span>
-          <span class="squad-price">${fmtPoints(priceVal)}</span>
-        </div>`;
-      }).join("")
-    : `<div class="squad-empty">No players in this squad yet.</div>`;
+  const squadHtml = isExpanded ? buildTeamSquadInnerHtml(t, squadSource) : "";
+  const squadRendered = isExpanded && !squadSource.pending ? "true" : "false";
 
   el.innerHTML = `
     <div class="item-main">
@@ -2837,16 +3164,18 @@ function teamItem(team) {
       <button class="btn btn-edit" data-action="edit" data-id="${t.id}">Edit</button>
       <button class="btn btn-danger" data-action="delete" data-id="${t.id}">Delete</button>
     </div>
-    <div class="team-squad${isExpanded ? "" : " hidden"}">${squadHtml}</div>`;
+    <div class="team-squad${isExpanded ? "" : " hidden"}" data-squad-rendered="${squadRendered}">${squadHtml}</div>`;
   return el;
 }
 
 function playerItem(p) {
   const el = document.createElement("div");
   el.className = "item";
-  const thumb = p.photo
-    ? `<img class="player-thumb" src="${p.photo}" alt="${esc(p.name)}" role="button" tabindex="0" />`
-    : `<div class="player-thumb player-thumb-empty">🏏</div>`;
+  const thumb = renderPlayerThumbHtml(p.id, p.photo, p.name, {
+    className: "player-thumb",
+    size: 64,
+    clickable: true,
+  });
   const subs = [`Base points: ${fmtPoints(p.basePrice)}`];
   if (p.soldTo) subs.push(`Team: ${esc(p.soldTo)}`);
   if (p.iconFor) subs.push(`Icon: ${esc(p.iconFor)}`);
@@ -3061,13 +3390,35 @@ function remainingPurse(data, t) {
   return Math.max(0, (t.purse || t.budget || 0) - teamSoldSum(data, t));
 }
 
+function formatSquadTypeLabel(type) {
+  const normalized = String(type || "player").toLowerCase();
+  if (normalized === "captain") return "Captain";
+  if (normalized === "icon") return "Icon";
+  return "Player";
+}
+
+function renderSquadTableRowHtml(row, index, isNew) {
+  const thumbHtml = renderPlayerThumbHtml(row.id, row.photo, row.name, {
+    className: "squad-table-thumb",
+    size: 36,
+    clickable: true,
+  });
+  return `<tr class="${isNew ? "row-new" : ""}">
+    <td>${index + 1}</td>
+    <td><div class="squad-player-cell">${thumbHtml}<span class="squad-player-name">${esc(row.name)}</span></div></td>
+    <td class="squad-type">${esc(row.typeLabel)}</td>
+    <td>${esc(row.priceText)}</td>
+  </tr>`;
+}
+
 function renderSquadPanel(data) {
   if (!aoSquadBody || !data) return;
   const teams = data.teams || [];
   if (aoSquadTeam) {
     const cur = squadTeamName || aoSquadTeam.value;
-    aoSquadTeam.innerHTML = teams.map(t =>
+    const optionsHtml = teams.map(t =>
       `<option value="${esc(t.name)}">${esc(t.name)}</option>`).join("");
+    if (aoSquadTeam.innerHTML !== optionsHtml) aoSquadTeam.innerHTML = optionsHtml;
     if (cur && teams.some(t => t.name === cur)) aoSquadTeam.value = cur;
     else if (teams.length) aoSquadTeam.value = teams[0].name;
     squadTeamName = aoSquadTeam.value || null;
@@ -3080,32 +3431,31 @@ function renderSquadPanel(data) {
     return;
   }
   const rows = getTeamSquad(team.name, data)
+    .slice()
     .sort((a, b) => {
       const rank = player => playerIsCaptainOf(player, team.id) ? 0
         : playerIsIconOf(player, team.id) ? 1 : 2;
       return rank(a) - rank(b);
     })
     .map(player => {
-      const type = playerIsCaptainOf(player, team.id) ? "Captain"
+      const typeLabel = playerIsCaptainOf(player, team.id) ? "Captain"
         : playerIsIconOf(player, team.id) ? "Icon" : "Player";
       return {
-        name: player.name,
-        type,
-        price: type === "Player" ? fmtPoints(player.soldPrice || 0) : "Nil",
-        pid: player.id,
+        id: player.id,
+        name: player.name || "",
+        photo: player.photo || "",
+        typeLabel,
+        priceText: typeLabel === "Player" ? fmtPoints(player.soldPrice || 0) : "Nil",
       };
     });
   aoSquadBody.innerHTML = rows.length
-    ? rows.map((r, i) =>
-        `<tr class="${r.pid && r.pid === lastSoldRowId ? "row-new" : ""}">
-          <td>${i + 1}</td><td>${esc(r.name)}</td><td class="squad-type">${r.type}</td><td>${r.price}</td>
-        </tr>`).join("")
+    ? rows.map((r, i) => renderSquadTableRowHtml(r, i, r.id && r.id === lastSoldRowId)).join("")
     : `<tr><td colspan="4" class="squad-empty">No squad yet</td></tr>`;
   if (aoSquadPurse) aoSquadPurse.textContent = `Remaining Points: ${fmtPoints(remainingPurse(data, team))}`;
   if (aoSquadCount) aoSquadCount.textContent = `Players: ${rows.length}`;
 }
 
-function renderViewerSquadFromData(data, teamId) {
+function renderViewerSquadFromData(data, teamId, prevRowIdsMap = null, teamSwitched = false) {
   const teamSelect = document.getElementById("ao-squad-team");
   const squadBody = document.getElementById("ao-squad-body");
   const squadPurse = document.getElementById("ao-squad-purse");
@@ -3114,8 +3464,12 @@ function renderViewerSquadFromData(data, teamId) {
   const teams = Array.isArray(data?.teams)
     ? data.teams.filter(team => team && typeof team === "object" && team.id != null)
     : [];
-  teamSelect.innerHTML = teams.map(team =>
-    `<option value="${esc(team.id)}">${esc(team.name)}</option>`).join("");
+  const optionsSig = teams.map(team => `${team.id}:${team.name}`).join("|");
+  if (teamSelect.dataset.optionsSig !== optionsSig) {
+    teamSelect.innerHTML = teams.map(team =>
+      `<option value="${esc(team.id)}">${esc(team.name)}</option>`).join("");
+    teamSelect.dataset.optionsSig = optionsSig;
+  }
   teamSelect.value = teamId == null ? "" : String(teamId);
   const team = teams.find(item => String(item.id) === String(teamSelect.value));
   if (!team) {
@@ -3124,28 +3478,44 @@ function renderViewerSquadFromData(data, teamId) {
     if (squadCount) squadCount.textContent = "";
     return;
   }
+  const hasCachedPlayers = Array.isArray(data?.players) && data.players.length > 0;
+  if (appStateSnapshotLoading && !hasCachedPlayers) {
+    squadBody.innerHTML = `<tr><td colspan="4" class="squad-empty">Loading squad...</td></tr>`;
+    if (squadPurse) squadPurse.textContent = "";
+    if (squadCount) squadCount.textContent = "";
+    return;
+  }
   const rows = getTeamSquad(team.name, data)
+    .slice()
     .sort((a, b) => {
       const rank = player => playerIsCaptainOf(player, team.id) ? 0
         : playerIsIconOf(player, team.id) ? 1 : 2;
       return rank(a) - rank(b);
     })
     .map(player => {
-      const type = playerIsCaptainOf(player, team.id) ? "Captain"
+      const typeLabel = playerIsCaptainOf(player, team.id) ? "Captain"
         : playerIsIconOf(player, team.id) ? "Icon" : "Player";
       return {
-        name: player.name,
-        type,
-        price: type === "Player" ? fmtPoints(player.soldPrice || 0) : "Nil",
+        id: player.id,
+        name: player.name || "",
+        photo: player.photo || "",
+        typeLabel,
+        priceText: typeLabel === "Player" ? fmtPoints(player.soldPrice || 0) : "Nil",
       };
     });
+  const selectedKey = String(team.id);
+  const previousIds = !teamSwitched && prevRowIdsMap ? prevRowIdsMap.get(selectedKey) : null;
+  const newRowIds = new Set();
+  if (previousIds) {
+    rows.forEach(row => {
+      if (row.id != null && !previousIds.has(String(row.id))) newRowIds.add(String(row.id));
+    });
+  }
+  if (prevRowIdsMap) {
+    prevRowIdsMap.set(selectedKey, new Set(rows.map(row => String(row.id))));
+  }
   squadBody.innerHTML = rows.length
-    ? rows.map((row, index) => `<tr>
-        <td>${index + 1}</td>
-        <td>${esc(row.name)}</td>
-        <td class="squad-type">${row.type}</td>
-        <td>${row.price}</td>
-      </tr>`).join("")
+    ? rows.map((row, index) => renderSquadTableRowHtml(row, index, newRowIds.has(String(row.id)))).join("")
     : `<tr><td colspan="4" class="squad-empty">No squad yet</td></tr>`;
   if (squadPurse) squadPurse.textContent = `Remaining Points: ${fmtPoints(remainingPurse(data, team))}`;
   if (squadCount) squadCount.textContent = `Players: ${rows.length}`;
@@ -3554,9 +3924,10 @@ function initViewerStage() {
   let viewerExited = false;
   let viewerJoined = false;
   let viewerTeamInitialized = false;
-  let viewerTeamManuallySelected = false;
   let viewerSelectedTeamId = "";
-  let lastViewerSoldEventKey = "";
+  let lastRenderedSquadKey = "";
+  let lastRenderedViewerTeamId = "";
+  const prevViewerSquadRowIds = new Map();
 
   const nav = document.querySelector(".site-header");
   const updateNavHeight = () => {
@@ -3583,9 +3954,8 @@ function initViewerStage() {
     renderCurrentState();
   });
   vSquadTeam?.addEventListener("change", () => {
-    viewerTeamManuallySelected = true;
     viewerSelectedTeamId = vSquadTeam.value;
-    if (currentLiveState) renderSquadFromStatus(currentLiveState);
+    if (currentLiveState) renderSquadFromStatus(currentLiveState, true);
   });
 
   function showMsg(text, type) {
@@ -3818,28 +4188,34 @@ function initViewerStage() {
     }
   }
 
-  function renderSquadFromStatus(state) {
+  function renderSquadFromStatus(state, force = false) {
+    const hasStateSquads = !!(state.squads && typeof state.squads === "object" && !Array.isArray(state.squads));
     const statusTeams = Array.isArray(state.teams)
       ? state.teams.filter(team => team && typeof team === "object" && team.id != null)
+      : [];
+    const squadObjectTeams = hasStateSquads
+      ? Object.entries(state.squads).map(([id, entry]) => ({ id, name: entry?.name || "" }))
       : [];
     const dbTeams = Array.isArray(db.teams)
       ? db.teams.filter(team => team && typeof team === "object" && team.id != null)
       : [];
-    const teams = dbTeams.length ? dbTeams : statusTeams;
-    const squadData = dbTeams.length ? db : { ...db, teams };
-    const soldEvent = state.lastEvent?.type === "sold" ? state.lastEvent : null;
-    const soldEventKey = soldEvent ? liveAuctionEventKey(soldEvent) : "";
+    const teams = hasStateSquads
+      ? (statusTeams.length ? statusTeams : squadObjectTeams)
+      : (dbTeams.length ? dbTeams : statusTeams);
 
     if (!viewerTeamInitialized) {
-      viewerSelectedTeamId = state.teamId == null ? "" : String(state.teamId);
+      const ownerTeam = session.role === "owner"
+        ? (Array.isArray(db.teams) ? db.teams : []).find(t =>
+            (t.email || "").trim().toLowerCase() === (session.email || "").toLowerCase())
+        : null;
+      if (ownerTeam && teams.some(team => String(team.id) === String(ownerTeam.id))) {
+        viewerSelectedTeamId = String(ownerTeam.id);
+      } else if (state.teamId != null && teams.some(team => String(team.id) === String(state.teamId))) {
+        viewerSelectedTeamId = String(state.teamId);
+      } else {
+        viewerSelectedTeamId = teams.length ? String(teams[0].id) : "";
+      }
       viewerTeamInitialized = true;
-      lastViewerSoldEventKey = soldEventKey;
-    } else if (!viewerTeamManuallySelected && soldEventKey &&
-        soldEventKey !== lastViewerSoldEventKey) {
-      const purchasedTeam = teams.find(team =>
-        String(team.name) === String(soldEvent.team));
-      if (purchasedTeam) viewerSelectedTeamId = String(purchasedTeam.id);
-      lastViewerSoldEventKey = soldEventKey;
     }
 
     if (!teams.some(team => String(team.id) === viewerSelectedTeamId)) {
@@ -3848,11 +4224,86 @@ function initViewerStage() {
         : teams.length ? String(teams[0].id) : "";
     }
     if (vSquadTeam) vSquadTeam.disabled = false;
-    renderViewerSquadFromData(squadData, viewerSelectedTeamId);
+
+    const teamSwitched = lastRenderedViewerTeamId !== "" && lastRenderedViewerTeamId !== viewerSelectedTeamId;
+
+    if (hasStateSquads) {
+      const squadBody = document.getElementById("ao-squad-body");
+      const squadPurse = document.getElementById("ao-squad-purse");
+      const squadCount = document.getElementById("ao-squad-count");
+      if (vSquadTeam) {
+        const optionsSig = teams.map(team => `${team.id}:${team.name}`).join("|");
+        if (vSquadTeam.dataset.optionsSig !== optionsSig) {
+          vSquadTeam.innerHTML = teams.map(team =>
+            `<option value="${esc(team.id)}">${esc(team.name)}</option>`).join("");
+          vSquadTeam.dataset.optionsSig = optionsSig;
+        }
+        vSquadTeam.value = viewerSelectedTeamId;
+      }
+      const renderKey = `squads|${state.rev ?? ""}|${viewerSelectedTeamId}`;
+      if (!force && renderKey === lastRenderedSquadKey && squadBody && squadBody.children.length > 0) {
+        return;
+      }
+      lastRenderedSquadKey = renderKey;
+      lastRenderedViewerTeamId = viewerSelectedTeamId;
+
+      const squadEntry = state.squads[viewerSelectedTeamId];
+      if (!squadEntry || typeof squadEntry !== "object") {
+        if (squadBody) squadBody.innerHTML = `<tr><td colspan="4" class="squad-empty">No squad yet</td></tr>`;
+        if (squadPurse) squadPurse.textContent = "";
+        if (squadCount) squadCount.textContent = "";
+        return;
+      }
+      const rawRows = Array.isArray(squadEntry.rows) ? squadEntry.rows : [];
+      const rows = rawRows.map(row => {
+        const dbPlayer = findPlayerById(row?.id);
+        const rawType = String(row?.type || "player").toLowerCase();
+        const typeLabel = formatSquadTypeLabel(rawType);
+        const priceText = rawType === "captain" || rawType === "icon" || row?.price === "Nil"
+          ? "Nil"
+          : fmtPoints(row?.price || 0);
+        return {
+          id: row?.id ?? dbPlayer?.id ?? "",
+          name: String(row?.name || dbPlayer?.name || ""),
+          photo: dbPlayer ? (dbPlayer.photo || "") : undefined,
+          typeLabel,
+          priceText,
+        };
+      });
+      const previousIds = !teamSwitched ? prevViewerSquadRowIds.get(viewerSelectedTeamId) : null;
+      const newRowIds = new Set();
+      if (previousIds) {
+        rows.forEach(row => {
+          if (row.id != null && !previousIds.has(String(row.id))) newRowIds.add(String(row.id));
+        });
+      }
+      prevViewerSquadRowIds.set(viewerSelectedTeamId, new Set(rows.map(row => String(row.id))));
+      if (squadBody) {
+        squadBody.innerHTML = rows.length
+          ? rows.map((row, index) => renderSquadTableRowHtml(row, index, newRowIds.has(String(row.id)))).join("")
+          : `<tr><td colspan="4" class="squad-empty">No squad yet</td></tr>`;
+      }
+      if (squadPurse) squadPurse.textContent = `Remaining Points: ${fmtPoints(squadEntry.remaining || 0)}`;
+      const countVal = Number.isFinite(Number(squadEntry.count)) ? Number(squadEntry.count) : rows.length;
+      if (squadCount) squadCount.textContent = `Players: ${countVal}`;
+      return;
+    }
+
+    const fallbackKey = `db|${db._ts ?? 0}|${appStateSnapshotLoading ? 1 : 0}|${viewerSelectedTeamId}`;
+    if (!force && fallbackKey === lastRenderedSquadKey) return;
+    lastRenderedSquadKey = fallbackKey;
+    lastRenderedViewerTeamId = viewerSelectedTeamId;
+    const squadData = dbTeams.length ? db : { ...db, teams };
+    renderViewerSquadFromData(squadData, viewerSelectedTeamId, prevViewerSquadRowIds, teamSwitched);
   }
 
   window.__renderLiveAuctionSquad = () => {
-    if (viewerJoined && currentLiveState) renderSquadFromStatus(currentLiveState);
+    if (!viewerJoined || !currentLiveState) return;
+    if (currentLiveState.squads && typeof currentLiveState.squads === "object") {
+      refreshMountedThumbnailsFromDB();
+      return;
+    }
+    renderSquadFromStatus(currentLiveState, true);
   };
 
   function renderPlayerFromStatus(state) {
@@ -3944,6 +4395,8 @@ function initViewerStage() {
       photoCache.clear();
       photoRequests.clear();
       missingPlayerFetches.clear();
+      prevViewerSquadRowIds.clear();
+      lastRenderedSquadKey = "";
       lastPlayerId = null;
       vPhoto?.removeAttribute("src");
       vPhoto?.classList.add("hidden");
@@ -7047,6 +7500,38 @@ refreshAuctionLiveUI();
 document.getElementById("year")?.replaceChildren(new Date().getFullYear());
 }
 
+function initTeamsLiveSquadSync() {
+  const teamsListEl = document.getElementById("teams-list");
+  if (!teamsListEl || teamsListEl.dataset.liveSquadSyncBound === "true") return;
+  teamsListEl.dataset.liveSquadSyncBound = "true";
+  let wasLive = isAuctionLive();
+  let lastLiveSquadRev = null;
+
+  liveAuctionStatusListeners.add(status => {
+    const liveNow = isAuctionLive();
+    if (liveNow && status && status.squads && typeof status.squads === "object") {
+      wasLive = true;
+      const rev = status.rev ?? status.ts ?? null;
+      if (rev !== lastLiveSquadRev) {
+        lastLiveSquadRev = rev;
+        renderList("teams", teamItem);
+      }
+    } else if (wasLive && !liveNow) {
+      wasLive = false;
+      lastLiveSquadRev = null;
+      renderList("teams", teamItem);
+      initRemoteDB().then(() => {
+        normalizePlayerTeams();
+        renderList("teams", teamItem);
+      }).catch(() => {});
+    }
+  });
+
+  setInterval(() => {
+    if (isAuctionLive()) refreshAuctionLiveStatus();
+  }, 5000);
+}
+
 async function boot() {
   const localTournamentNormalization = normalizeTournaments();
   if (localTournamentNormalization.changed) saveDB(db);
@@ -7055,9 +7540,18 @@ async function boot() {
   bindStaticUI();
   paintUI();
 
-  // 2) Load registrations alongside the shared snapshot using the shared client.
+  // 2) Cap "Loading squad..." at 2 seconds even on slow networks.
+  const snapshotLoadingTimer = setTimeout(() => {
+    if (!appStateSnapshotLoading) return;
+    appStateSnapshotLoading = false;
+    if (document.getElementById("teams-list")) renderList("teams", teamItem);
+    window.__renderLiveAuctionSquad?.();
+  }, 2000);
+
+  // 3) Load registrations alongside the shared snapshot using the shared client.
   const registrationsPromise = initializePlayerRegistrationReview();
   await Promise.all([initRemoteDB(), registrationsPromise]);
+  clearTimeout(snapshotLoadingTimer);
   appStateSnapshotLoading = false;
   tournamentRegistrationStateLoading = false;
   const remoteTournamentNormalization = normalizeTournaments();
@@ -7082,9 +7576,11 @@ async function boot() {
   window.__renderTournamentCards?.();
   initializeCelebrationSync();
   startLiveSync();
+  initTeamsLiveSquadSync();
   startAuctionLiveStatusSync();
   initViewerStage();
   paintUI();
+  refreshMountedThumbnailsFromDB();
 
   // Admin landing mid-auction → open the live stage once on page load
   if (db.auction.live && session.role === "admin" && aoSoldBtn) openAuctionStage();

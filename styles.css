@@ -755,7 +755,9 @@ img:not(.player-photo-lightbox-image) { cursor: zoom-in; }
 .player-thumb:focus-visible { outline: 3px solid var(--gold); outline-offset: 3px; }
 .player-thumb-empty {
   display: flex; align-items: center; justify-content: center;
-  background: linear-gradient(135deg, #FEF2F2, #FEE2E2); font-size: 1.3rem;
+  background: linear-gradient(135deg, #FEF2F2, #FEE2E2);
+  color: var(--red-dark); font-size: 1rem; font-weight: 800;
+  letter-spacing: .5px; text-transform: uppercase;
   cursor: default;
 }
 .player-photo-lightbox {
@@ -1022,6 +1024,8 @@ img:not(.player-photo-lightbox-image) { cursor: zoom-in; }
     z-index: 10001;
   }
   .player-thumb { width: 56px; height: 56px; }
+  .squad-player-cell { gap: 8px; }
+  .squad-table-thumb { width: 30px; height: 30px; font-size: .7rem; }
 }
 .live-auction-page .stage-main {
   height: 100%; min-height: 0; box-sizing: border-box;
@@ -1098,6 +1102,20 @@ img:not(.player-photo-lightbox-image) { cursor: zoom-in; }
   text-transform: uppercase; letter-spacing: .35px; white-space: normal;
 }
 .squad-table td:last-child { text-align: right; color: #fff; white-space: nowrap; }
+.squad-player-cell {
+  display: flex; align-items: center; gap: 10px; min-width: 0;
+}
+.squad-player-name { min-width: 0; overflow-wrap: anywhere; }
+.squad-table-thumb {
+  width: 36px; height: 36px; border-radius: 50%; object-fit: cover; object-position: center top;
+  border: 2px solid var(--gold); flex-shrink: 0;
+}
+.squad-table-thumb.player-thumb-empty {
+  display: inline-flex; align-items: center; justify-content: center;
+  background: linear-gradient(135deg, var(--red), var(--red-dark));
+  color: #fff; font-size: .78rem; font-weight: 800; letter-spacing: .4px;
+  cursor: default;
+}
 .squad-table tbody tr.row-new { animation: row-flash 1.6s ease; }
 @keyframes row-flash {
   0% { background: rgba(22,163,74,.55); }

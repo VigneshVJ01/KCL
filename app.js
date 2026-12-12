@@ -5034,11 +5034,17 @@ function refreshAuctionLiveUI() {
   if (resetAuctionBtn) resetAuctionBtn.classList.toggle("hidden", live || !isAdmin);
 
   const heroChip = document.getElementById("hero-live-chip");
-  if (heroChip) heroChip.classList.toggle("hidden", !live);
+  if (heroChip) {
+    heroChip.classList.toggle("hidden", !live);
+    heroChip.toggleAttribute("hidden", !live);
+  }
 
-  // "View Auction" buttons show for all roles while live
+  // "View Auction" links show for admin, owners and audience only while the auction is
+  // live. Toggle the existing element (never re-create it, never touch its href): the
+  // `hidden` attribute is the source of truth; the class keeps older markup in sync.
   document.querySelectorAll(".view-auction-btn").forEach(btn => {
     btn.classList.toggle("hidden", !live);
+    btn.toggleAttribute("hidden", !live);
   });
 
 }

@@ -132,7 +132,7 @@ html.no-owner-links .owner-only-section { display: none; }
   box-shadow: var(--shadow);
 }
 .hero::before {
-  content: ""; position: absolute; inset: 0; opacity: .14;
+  content: ""; position: absolute; inset: 0; opacity: .14; pointer-events: none;
   background-image:
     radial-gradient(circle at 15% 20%, #fff 0 2px, transparent 3px),
     radial-gradient(circle at 85% 30%, #fff 0 2px, transparent 3px),
@@ -288,6 +288,14 @@ main { padding: 28px 0 56px; display: flex; flex-direction: column; gap: 20px; }
 .btn-danger:hover { background: #FECACA; }
 .btn-live { background: var(--green); color: #fff; }
 .btn-live:hover { background: #15803D; }
+/* "View Live Auction" / "View Auction" links: sit above the decorative hero layer
+   (and any overlay) so a click/tap/Enter/Space always reaches the real <a href>. */
+#view-live-btn, .view-auction-btn {
+  position: relative; z-index: 2; pointer-events: auto; cursor: pointer;
+}
+/* the `hidden` attribute must beat .btn { display: inline-flex } (author origin beats
+   the UA [hidden] rule), so an explicit rule is required for attribute toggling to hide. */
+#view-live-btn[hidden], .view-auction-btn[hidden] { display: none !important; }
 .btn-end { background: #fff; color: var(--danger); border: 2px solid var(--danger); }
 .btn-end:hover { background: #FEF2F2; }
 .btn-secondary-green { background: #fff; color: var(--green); border: 2px solid var(--green); }

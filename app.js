@@ -148,6 +148,138 @@ function getSupabaseClient() {
   });
 }
 
+/* ============================================================
+ * PLAYER PHOTOS — SUPABASE STORAGE
+ * ------------------------------------------------------------
+ * Photos live in the public "player-photos" bucket at
+ * players/<playerId>.jpg (+ players/<playerId>_thumb.jpg).
+ * player.photoUrl / player.thumbUrl hold the public URLs; the old
+ * data-URL player.photo is kept only until a player is migrated.
+ * ============================================================ */
+const PLAYER_PHOTO_BUCKET = "player-photos";
+const FULL_PHOTO_MAX = 800;
+const FULL_PHOTO_QUALITY = 0.8;
+const THUMB_PHOTO_SIZE = 160;
+const THUMB_PHOTO_QUALITY = 0.7;
+
+function isRemotePhotoSrc(src) {
+  return /^(?:https?:)?\/\//i.test(String(src || ""));
+}
+
+// Full-size photo: storage URL first, then the legacy data-URL photo.
+function playerPhotoSrc(player) {
+  if (!player) return "";
+  const url = String(player.photoUrl || "");
+  if (url) return url;
+  return String(player.photo || "");
+}
+
+// Small photo for rows/tables: thumbnail URL, then full URL, then legacy data URL.
+function playerThumbSrc(player) {
+  if (!player) return "";
+  const thumb = String(player.thumbUrl || "");
+  if (thumb) return thumb;
+  const url = String(player.photoUrl || "");
+  if (url) return url;
+  return String(player.photo || "");
+}
+
+// Only the remote (Storage) URL, or "" when the player is not migrated yet.
+function playerRemotePhotoUrl(player) {
+  const url = String(player?.photoUrl || "");
+  return isRemotePhotoSrc(url) ? url : "";
+}
+
+function playerPhotoStoragePath(playerId, thumb = false) {
+  const id = String(playerId == null ? "" : playerId).trim() || "unknown";
+  return `players/${id}${thumb ? "_thumb" : ""}.jpg`;
+}
+
+function dataUrlToBlob(dataUrl) {
+  return new Promise(resolve => {
+    try {
+      const raw = String(dataUrl || "");
+      const comma = raw.indexOf(",");
+      if (!/^data:/i.test(raw) || comma < 0) { resolve(null); return; }
+      const header = raw.slice(5, comma);
+      const body = raw.slice(comma + 1);
+      const mime = (header.split(";")[0] || "image/jpeg") || "image/jpeg";
+      let bytes;
+      if (/;base64/i.test(header)) {
+        const bin = atob(body);
+        bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      } else {
+        const text = decodeURIComponent(body);
+        bytes = new Uint8Array(text.length);
+        for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+      }
+      resolve(new Blob([bytes], { type: mime }));
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+// Resize an existing data-URL photo to a JPEG data URL.
+function resizeDataUrl(dataUrl, maxSize = FULL_PHOTO_MAX, quality = FULL_PHOTO_QUALITY) {
+  return new Promise(resolve => {
+    if (!dataUrl) { resolve(""); return; }
+    const img = new Image();
+    if (isRemotePhotoSrc(dataUrl)) img.crossOrigin = "anonymous";
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || img.width;
+        const h = img.naturalHeight || img.height;
+        if (!w || !h) { resolve(""); return; }
+        const scale = Math.min(1, maxSize / Math.max(w, h));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(w * scale));
+        canvas.height = Math.max(1, Math.round(h * scale));
+        canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL("image/jpeg", quality));
+      } catch {
+        resolve("");
+      }
+    };
+    img.onerror = () => resolve("");
+    img.src = dataUrl;
+  });
+}
+
+// Upload one JPEG (full or thumbnail) to the bucket and return its public URL.
+async function uploadPlayerPhoto(playerId, dataUrl, { thumb = false } = {}) {
+  const client = sbClient || await getSupabaseClient();
+  if (!client) throw new Error("Supabase is unavailable. Check the connection and retry.");
+  const blob = await dataUrlToBlob(dataUrl);
+  if (!blob) throw new Error("The photo could not be processed.");
+  const path = playerPhotoStoragePath(playerId, thumb);
+  const { error } = await client.storage.from(PLAYER_PHOTO_BUCKET).upload(path, blob, {
+    upsert: true,
+    contentType: "image/jpeg",
+    cacheControl: "31536000",
+  });
+  if (error) throw error;
+  const { data } = client.storage.from(PLAYER_PHOTO_BUCKET).getPublicUrl(path);
+  const publicUrl = String((data && data.publicUrl) || "");
+  if (!publicUrl) throw new Error("Could not build the public photo URL.");
+  // Cache-buster so a replaced photo refreshes on every device.
+  return `${publicUrl}?v=${Date.now()}`;
+}
+
+// Upload the full photo plus a 160px thumbnail for one player.
+async function uploadPlayerPhotoPair(playerId, dataUrl) {
+  const fullUrl = await uploadPlayerPhoto(playerId, dataUrl, { thumb: false });
+  let thumbUrl = "";
+  try {
+    const thumbData = await resizeDataUrl(dataUrl, THUMB_PHOTO_SIZE, THUMB_PHOTO_QUALITY);
+    if (thumbData) thumbUrl = await uploadPlayerPhoto(playerId, thumbData, { thumb: true });
+  } catch (error) {
+    console.warn("Could not build the player thumbnail; using the full photo.", error);
+  }
+  return { photoUrl: fullUrl, thumbUrl };
+}
+
 function isEmptyDB(d) {
   return !(d.teams || []).length && !(d.players || []).length && !(d.links || []).length &&
     !(d.notes || []).length && !(d.tournaments || []).length &&
@@ -770,6 +902,7 @@ function buildLiveAuctionSquads() {
           role: player.role || "Player",
           type,
           price: type === "player" ? (Number(player.soldPrice) || 0) : 0,
+          thumbUrl: playerThumbSrc(player),
         };
       });
     squads[teamId] = {
@@ -789,6 +922,7 @@ function publishLiveAuctionState({ resetRevision = false, ended = false } = {}) 
     db.teams.find(team => team.name === auctionEvent.team) || db.teams[0] || null;
   const currentPlayer = (db.players || []).find(player =>
     String(player.id) === String(db.auction.stagePlayerId));
+  const nextStagePlayer = stageQueue[0] || null;
   const squads = buildLiveAuctionSquads();
   const selectedSquadEntry = selectedTeam && selectedTeam.id != null
     ? squads[String(selectedTeam.id)]
@@ -824,6 +958,8 @@ function publishLiveAuctionState({ resetRevision = false, ended = false } = {}) 
     live: !!db.auction.live,
     stagePlayerId: db.auction.stagePlayerId ?? null,
     nextPlayerId: stageQueue[0]?.id ?? null,
+    // Public Storage URL of the next player's photo (URL only, never the image).
+    nextPhotoUrl: playerRemotePhotoUrl(nextStagePlayer) || null,
     ended: ended === true && !db.auction.live,
     startedAt: Number(db.auction.liveAt) || 0,
     player: currentPlayer ? {
@@ -831,6 +967,8 @@ function publishLiveAuctionState({ resetRevision = false, ended = false } = {}) 
       name: currentPlayer.name || "",
       role: currentPlayer.role || "Player",
       basePrice: Number(currentPlayer.basePrice) || 0,
+      // Storage URL so viewers render the stage photo without fetching app_state.
+      photoUrl: playerRemotePhotoUrl(currentPlayer) || null,
     } : null,
     counts: {
       sold: (db.auction.soldPlayers || []).length,
@@ -1276,9 +1414,9 @@ function refreshTeamFormPreviews(team) {
   if (ownerName) ownerName.textContent = captain ? captain.name || "Not Assigned" : "Not Assigned";
   if (iconName) iconName.textContent = iconPlayer ? iconPlayer.name || "Not Assigned" : "Not Assigned";
   updateTeamPreviewImage("logo-preview", "logo-placeholder", currentTeam && currentTeam.logo);
-  updateTeamPreviewImage("owner-photo-preview", "owner-photo-placeholder", captain && captain.photo);
+  updateTeamPreviewImage("owner-photo-preview", "owner-photo-placeholder", captain && playerPhotoSrc(captain));
   updateTeamPreviewImage("icon-player-photo-preview", "icon-player-photo-placeholder",
-    iconPlayer && iconPlayer.photo);
+    iconPlayer && playerPhotoSrc(iconPlayer));
 }
 
 function setPlayerIconTeam(player, team) {
@@ -1342,7 +1480,7 @@ function syncCaptainToTeam(player, team) {
   player.basePrice = 0;
   team.owner = String(player.name || "").trim();
   team.ownerPlayerId = String(player.id);
-  team.ownerPhoto = player.photo || "";
+  team.ownerPhoto = playerPhotoSrc(player);
 }
 
 function clearCaptainFromTeam(player, team) {
@@ -1355,7 +1493,7 @@ function clearCaptainFromTeam(player, team) {
     candidate !== player && playerIsCaptainOf(candidate, team));
   team.owner = replacement ? String(replacement.name || "").trim() : "";
   team.ownerPlayerId = replacement ? String(replacement.id) : "";
-  team.ownerPhoto = replacement ? replacement.photo || "" : "";
+  team.ownerPhoto = replacement ? playerPhotoSrc(replacement) : "";
 }
 
 function samePlayerName(first, second) {
@@ -1574,7 +1712,7 @@ function normalizePlayerTeams() {
     if (captain) {
       team.owner = String(captain.name || "").trim();
       team.ownerPlayerId = String(captain.id);
-      team.ownerPhoto = captain.photo || "";
+      team.ownerPhoto = playerPhotoSrc(captain);
     } else {
       team.owner = "";
       team.ownerPlayerId = "";
@@ -1583,7 +1721,7 @@ function normalizePlayerTeams() {
     if (iconPlayer) {
       team.iconPlayerId = String(iconPlayer.id);
       team.iconPlayer = String(iconPlayer.name || "").trim();
-      team.iconPlayerPhoto = iconPlayer.photo || "";
+      team.iconPlayerPhoto = playerPhotoSrc(iconPlayer);
     } else {
       team.iconPlayerId = "";
       team.iconPlayer = "";
@@ -2724,6 +2862,8 @@ function schedulePlayerThumbnailBatch() {
 
 function enqueuePlayerThumbnail(playerId, photo) {
   if (playerId == null || !photo) return;
+  // Storage photos are already served as ready-to-use thumbnails — no canvas work needed.
+  if (isRemotePhotoSrc(photo)) return;
   const key = String(playerId);
   const sig = playerPhotoSignature(photo);
   if (!sig) return;
@@ -2735,6 +2875,11 @@ function enqueuePlayerThumbnail(playerId, photo) {
 }
 
 function renderPlayerThumbHtml(playerId, photo, playerName, { className = "player-thumb", size = 64, clickable = true } = {}) {
+  // Photos migrated to Supabase Storage render straight from their public URL
+  // (no canvas thumbnail pipeline, no CORS-tainted image handling).
+  if (isRemotePhotoSrc(photo)) {
+    return `<img class="${esc(className)}" src="${esc(photo)}" alt="${esc(playerName || "Player")}" width="${size}" height="${size}" loading="lazy" decoding="async"${clickable ? ' role="button" tabindex="0"' : ""} />`;
+  }
   const cached = getCachedPlayerThumbnail(playerId, photo);
   if (cached) {
     return `<img class="${esc(className)}" src="${esc(cached)}" alt="${esc(playerName || "Player")}" width="${size}" height="${size}" loading="lazy" decoding="async"${clickable ? ' role="button" tabindex="0"' : ""} />`;
@@ -2752,10 +2897,11 @@ function refreshMountedThumbnailsFromDB() {
     const id = node.getAttribute("data-thumb-player-id");
     if (!id) return;
     const player = findPlayerById(id);
-    if (!player?.photo) return;
-    const cached = getCachedPlayerThumbnail(id, player.photo);
+    const src = player ? playerThumbSrc(player) : "";
+    if (!src) return;
+    const cached = getCachedPlayerThumbnail(id, src);
     if (cached) upgradeMountedPlayerThumbnails(id, cached);
-    else enqueuePlayerThumbnail(id, player.photo);
+    else enqueuePlayerThumbnail(id, src);
   });
 }
 
@@ -3063,6 +3209,7 @@ function bindListSection(key, fields, renderItem, filter) {
   const teamLogoInput = key === "teams" ? form.elements.logo : null;
   let photoRemoved = false;
   let originalPhoto = "";
+  let newPlayerPhotoSelected = false;
   let previewObjectUrl = null;
   let teamLogoPreviewObjectUrl = null;
 
@@ -3212,6 +3359,7 @@ function bindListSection(key, fields, renderItem, filter) {
       playerPhotoInput.value = "";
       photoRemoved = false;
       originalPhoto = "";
+      newPlayerPhotoSelected = false;
       releasePreviewObjectUrl();
       setPlayerPhotoPreview("");
     }
@@ -3236,6 +3384,7 @@ function bindListSection(key, fields, renderItem, filter) {
       const file = fileInput && fileInput.files && fileInput.files[0];
       if (file) {
         data.photo = await fileToDataURL(file);
+        newPlayerPhotoSelected = true;
       } else if (photoRemoved) {
         data.photo = "";
       } else if (editingId) {
@@ -3413,6 +3562,27 @@ function bindListSection(key, fields, renderItem, filter) {
 
       setPlayerIconTeam(savedItem, teamForReference(data.iconTeamId || data.iconFor));
     }
+
+    // Move a newly chosen player photo to Supabase Storage and store its public URL.
+    // The original data URL is only dropped once the upload has succeeded.
+    if (key === "players" && savedItem) {
+      if (newPlayerPhotoSelected) {
+        try {
+          const { photoUrl, thumbUrl } = await uploadPlayerPhotoPair(savedItem.id, data.photo);
+          savedItem.photoUrl = photoUrl;
+          savedItem.thumbUrl = thumbUrl || "";
+          savedItem.photo = "";
+        } catch (error) {
+          console.error("Could not upload the player photo to storage.", error);
+          savedItem.photo = data.photo;
+          showToast("The photo could not be uploaded. The original photo is still saved — retry with \"Move photos to storage\".");
+        }
+      } else if (photoRemoved) {
+        savedItem.photo = "";
+        savedItem.photoUrl = "";
+        savedItem.thumbUrl = "";
+      }
+    }
     if (key === "teams" || key === "players") normalizePlayerTeams();
     if (key === "teams" && slotChangeToConfirm && savedItem) {
       slotChangeToConfirm.teamId = String(savedItem.id);
@@ -3444,6 +3614,7 @@ function bindListSection(key, fields, renderItem, filter) {
       playerPhotoInput.value = "";
       photoRemoved = false;
       originalPhoto = "";
+      newPlayerPhotoSelected = false;
       releasePreviewObjectUrl();
       setPlayerPhotoPreview("");
     }
@@ -3511,7 +3682,7 @@ function bindListSection(key, fields, renderItem, filter) {
       if (playerPhotoInput) {
         playerPhotoInput.value = "";
         photoRemoved = false;
-        originalPhoto = item.photo || "";
+        originalPhoto = playerPhotoSrc(item);
         releasePreviewObjectUrl();
         setPlayerPhotoPreview(originalPhoto);
       }
@@ -3544,7 +3715,7 @@ function getTeamSquadSource(team, liveStatusOverride = null) {
       return {
         id: row?.id ?? dbPlayer?.id ?? "",
         name: String(row?.name || dbPlayer?.name || ""),
-        photo: dbPlayer ? (dbPlayer.photo || "") : undefined,
+        photo: row?.thumbUrl ? String(row.thumbUrl) : (dbPlayer ? playerThumbSrc(dbPlayer) : undefined),
         role: String(row?.role || dbPlayer?.role || "Player"),
         isCaptain: rowType === "captain" || (dbPlayer ? playerIsCaptainOf(dbPlayer, t.id) : false),
         isIcon: rowType === "icon" || (dbPlayer ? playerIsIconOf(dbPlayer, t.id) : false),
@@ -3566,7 +3737,7 @@ function getTeamSquadSource(team, liveStatusOverride = null) {
     .map(p => ({
       id: p.id,
       name: p.name || "",
-      photo: p.photo || "",
+      photo: playerThumbSrc(p),
       role: p.role || "Player",
       isCaptain: playerIsCaptainOf(p, t.id),
       isIcon: playerIsIconOf(p, t.id),
@@ -3792,7 +3963,7 @@ function teamItem(team) {
 function playerItem(p) {
   const el = document.createElement("div");
   el.className = "item";
-  const thumb = renderPlayerThumbHtml(p.id, p.photo, p.name, {
+  const thumb = renderPlayerThumbHtml(p.id, playerThumbSrc(p), p.name, {
     className: "player-thumb",
     size: 64,
     clickable: true,
@@ -4058,7 +4229,7 @@ function renderSquadPanel(data) {
       return {
         id: player.id,
         name: player.name || "",
-        photo: player.photo || "",
+        photo: playerThumbSrc(player),
         typeLabel,
         priceText: typeLabel === "Player" ? fmtPoints(player.soldPrice || 0) : "Nil",
       };
@@ -4107,7 +4278,7 @@ function renderViewerSquadFromData(data, teamId, prevRowIdsMap = null, teamSwitc
       return {
         id: player.id,
         name: player.name || "",
-        photo: player.photo || "",
+        photo: playerThumbSrc(player),
         typeLabel,
         priceText: typeLabel === "Player" ? fmtPoints(player.soldPrice || 0) : "Nil",
       };
@@ -4199,8 +4370,15 @@ function showStagePlayer(p) {
   aoSkipBtn?.classList.remove("hidden");
   aoTeamPicker?.classList.add("hidden");
   updateUndoSaleButton();
-  if (p.photo) { aoPhoto.src = p.photo; aoPhoto.classList.remove("hidden"); }
-  else { aoPhoto.removeAttribute("src"); aoPhoto.classList.add("hidden"); }
+  if (p.photoUrl || p.photo) {
+    const stagePhotoSrc = playerPhotoSrc(p);
+    aoPhoto.dataset.playerId = String(p.id ?? "");
+    if (aoPhoto.getAttribute("src") !== stagePhotoSrc) aoPhoto.src = stagePhotoSrc;
+    aoPhoto.classList.remove("hidden");
+  } else {
+    aoPhoto.removeAttribute("src");
+    aoPhoto.classList.add("hidden");
+  }
   aoName.textContent = p.name || "—";
   const sold = (db.auction.soldPlayers || []).length;
   const unsold = (db.auction.unsoldPlayers || []).length;
@@ -4530,6 +4708,8 @@ function initViewerStage() {
   const photoCache = new Map();
   const photoRequests = new Map();
   const missingPlayerFetches = new Set();
+  // Storage URLs that failed to load twice — never retried again, only the placeholder.
+  const failedPhotoUrls = new Set();
   let viewerExited = false;
   let viewerJoined = false;
   let viewerTeamInitialized = false;
@@ -4687,22 +4867,69 @@ function initViewerStage() {
     if (vPhotoInitials) vPhotoInitials.textContent = initials.toUpperCase();
   }
 
+  const preloadedPhotoUrls = new Set();
+  // Warm the browser cache for an upcoming Storage photo URL so the stage swaps instantly.
+  function preloadPhoto(src) {
+    if (!isRemotePhotoSrc(src) || preloadedPhotoUrls.has(src)) return;
+    preloadedPhotoUrls.add(src);
+    const img = new Image();
+    img.decoding = "async";
+    img.src = src;
+  }
+
   function showPlayerPhoto(playerId, player) {
-    const photo = photoCache.get(String(playerId));
+    // The Storage URL published in the live state wins; the cached data-URL photo is
+    // only used for players that have not been migrated yet.
+    const remote = player && isRemotePhotoSrc(player.photoUrl) ? String(player.photoUrl) : "";
+    const cached = photoCache.get(String(playerId));
+    const photo = remote || cached || "";
     if (!photo || !vPhoto) {
       showPhotoPlaceholder(player);
       return;
     }
     vPhoto.dataset.playerId = String(playerId);
-    if (vPhoto.getAttribute("src") !== photo) vPhoto.src = photo;
+    if (failedPhotoUrls.has(photo)) {
+      showPhotoPlaceholder(player);
+      return;
+    }
+    if (vPhoto.getAttribute("src") !== photo) {
+      delete vPhoto.dataset.photoRetried;
+      // Keep the neutral initials placeholder on screen while the photo loads.
+      showPhotoPlaceholder(player);
+      vPhoto.src = photo;
+      if (vPhoto.complete && vPhoto.naturalWidth > 0) {
+        vPhoto.classList.remove("hidden");
+        vPhotoPlaceholder?.classList.add("hidden");
+      }
+      return;
+    }
     vPhoto.classList.remove("hidden");
     vPhotoPlaceholder?.classList.add("hidden");
   }
 
+  // Reveal the stage photo only once it has actually loaded.
+  vPhoto?.addEventListener("load", () => {
+    if (!vPhoto.getAttribute("src")) return;
+    vPhoto.classList.remove("hidden");
+    vPhotoPlaceholder?.classList.add("hidden");
+  });
+
   vPhoto?.addEventListener("error", () => {
     const failedId = vPhoto.dataset.playerId;
     if (failedId && String(currentLiveState?.stagePlayerId) !== failedId) return;
+    const src = String(vPhoto.getAttribute("src") || "");
+    // Retry a Storage photo once (fresh cache-buster), then keep the placeholder.
+    if (failedId && isRemotePhotoSrc(src) && vPhoto.dataset.photoRetried !== "1") {
+      vPhoto.dataset.photoRetried = "1";
+      vPhoto.src = /([?&])v=\d+/.test(src)
+        ? src.replace(/([?&])v=\d+/, `$1v=${Date.now()}`)
+        : `${src}${src.includes("?") ? "&" : "?"}retry=${Date.now()}`;
+      return;
+    }
     if (failedId) photoCache.set(failedId, null);
+    // Remember the failed Storage URL so it is never retried in a loop.
+    const currentPhotoUrl = currentLiveState?.player?.photoUrl;
+    if (isRemotePhotoSrc(currentPhotoUrl)) failedPhotoUrls.add(String(currentPhotoUrl));
     showPhotoPlaceholder(currentLiveState?.player);
   });
 
@@ -4874,7 +5101,7 @@ function initViewerStage() {
         return {
           id: row?.id ?? dbPlayer?.id ?? "",
           name: String(row?.name || dbPlayer?.name || ""),
-          photo: dbPlayer ? (dbPlayer.photo || "") : undefined,
+          photo: row?.thumbUrl ? String(row.thumbUrl) : (dbPlayer ? playerThumbSrc(dbPlayer) : undefined),
           typeLabel,
           priceText,
         };
@@ -4929,7 +5156,10 @@ function initViewerStage() {
         <span class="badge">${esc(player.role || "Player")}</span>
         <span class="stage-price">Base: ${fmtPoints(player.basePrice)}</span>`;
       showPlayerPhoto(state.stagePlayerId, player);
-      if (!photoCache.has(String(state.stagePlayerId))) requestPlayerPhoto(state.stagePlayerId);
+      // The app_state photo fetch is only a fallback for players not yet migrated to Storage.
+      if (!isRemotePhotoSrc(player.photoUrl) && !photoCache.has(String(state.stagePlayerId))) {
+        requestPlayerPhoto(state.stagePlayerId);
+      }
     }
     const counts = state.counts || {};
     vCounter.textContent = `${Number(counts.sold) || 0} sold · ${Number(counts.left) || 0} left · ${Number(counts.unsold) || 0} unsold`;
@@ -4975,8 +5205,16 @@ function initViewerStage() {
     if (viewerExited) vRejoin?.classList.remove("hidden");
     else vRejoin?.classList.add("hidden");
 
-    if (state.nextPlayerId != null) requestPlayerPhoto(state.nextPlayerId);
-    if (state.stagePlayerId != null) requestPlayerPhoto(state.stagePlayerId);
+    // Storage photos are served straight from the published URLs and preloaded here.
+    // Only un-migrated players (no Storage URL) fall back to the app_state photo fetch.
+    preloadPhoto(state.nextPhotoUrl);
+    preloadPhoto(state.player?.photoUrl);
+    if (state.nextPlayerId != null && !isRemotePhotoSrc(state.nextPhotoUrl)) {
+      requestPlayerPhoto(state.nextPlayerId);
+    }
+    if (state.stagePlayerId != null && !isRemotePhotoSrc(state.player?.photoUrl)) {
+      requestPlayerPhoto(state.stagePlayerId);
+    }
     if (!inStage) return;
 
     showStageEvent(state);
@@ -5004,9 +5242,12 @@ function initViewerStage() {
       photoCache.clear();
       photoRequests.clear();
       missingPlayerFetches.clear();
+      preloadedPhotoUrls.clear();
+      failedPhotoUrls.clear();
       prevViewerSquadRowIds.clear();
       lastRenderedSquadKey = "";
       lastPlayerId = null;
+      vPhoto?.removeAttribute("data-player-id");
       vPhoto?.removeAttribute("src");
       vPhoto?.classList.add("hidden");
       vPhotoPlaceholder?.classList.add("hidden");
@@ -5315,7 +5556,7 @@ function matchResult(m) {
 }
 function playerName(id) { const p = db.players.find(x => x.id === id); return p ? p.name : "—"; }
 function teamLogo(name) { const t = (db.teams || []).find(x => x.name === name); return t ? (t.logo || "") : ""; }
-function playerPhoto(name) { const p = (db.players || []).find(x => x.name === name); return p ? (p.photo || "") : ""; }
+function playerPhoto(name) { const p = (db.players || []).find(x => x.name === name); return p ? playerPhotoSrc(p) : ""; }
 function avatarImg(src, cls) { return src ? `<img class="${cls}" src="${src}" alt="" />` : ""; }
 function playerTeam(name) { const p = (db.players || []).find(x => x.name === name); return p ? (p.soldTo || "") : ""; }
 function capBadge(name, team) {
@@ -7881,39 +8122,52 @@ function initializePlayerRegistrationReview() {
     let skippedExisting = 0;
     let skippedInvalid = 0;
 
-    rows.forEach(row => {
+    for (const row of rows) {
       if (!row || typeof row !== "object") {
         skippedInvalid++;
-        return;
+        continue;
       }
       const name = String(row.name || "").trim();
       const nameKey = name.toLowerCase();
       if (!name) {
         skippedInvalid++;
-        return;
+        continue;
       }
       if (existingNames.has(nameKey)) {
         skippedExisting++;
-        return;
+        continue;
       }
 
       const role = recoveryRole(row.role);
       if (!role) {
         skippedInvalid++;
-        return;
+        continue;
       }
-      createPlayerRecord({
+      const photo = safePhoto(row.photo);
+      const restoredPlayer = createPlayerRecord({
         name,
         role,
-        photo: safePhoto(row.photo),
+        photo,
         basePrice: 0,
         team: "",
         iconFor: "",
         captainFor: "",
       });
+      // Move the restored photo to Storage; drop the data URL only on success.
+      if (photo) {
+        try {
+          const { photoUrl, thumbUrl } = await uploadPlayerPhotoPair(restoredPlayer.id, photo);
+          restoredPlayer.photoUrl = photoUrl;
+          restoredPlayer.thumbUrl = thumbUrl || "";
+          restoredPlayer.photo = "";
+        } catch (error) {
+          console.error("Could not upload the recovered player's photo to storage.", error);
+          restoredPlayer.photo = photo;
+        }
+      }
       existingNames.add(nameKey);
       restoredNames.push(name);
-    });
+    }
 
     if (restoredNames.length) {
       saveDB(db);
@@ -7939,6 +8193,19 @@ function initializePlayerRegistrationReview() {
         name, role, photo, basePrice: 0, team: "", iconFor: "", captainFor: "",
       });
       addedPlayers.set(id, player);
+      // Move the approved registration's photo to Storage; drop the data URL only on success.
+      if (!player.photoUrl) {
+        try {
+          const { photoUrl, thumbUrl } = await uploadPlayerPhotoPair(player.id, photo);
+          player.photoUrl = photoUrl;
+          player.thumbUrl = thumbUrl || "";
+          if (player.photo === photo) player.photo = "";
+        } catch (error) {
+          console.error("Could not upload the approved player's photo to storage.", error);
+          player.photo = photo;
+          showToast("The photo could not be uploaded. The original photo is still saved — retry with \"Move photos to storage\".");
+        }
+      }
     }
     saveDB(db);
     renderList("players", playerItem);
@@ -8175,6 +8442,104 @@ function initializePlayerRegistrationReview() {
 // Notes are private to each owner (keyed by login email)
 const myNotes = n => n.owner === (session.email || session.name);
 
+// Admin-only one-time migration: move legacy data-URL player photos into Supabase Storage.
+function initializePlayerPhotoMigration() {
+  const button = document.getElementById("move-player-photos");
+  const statusEl = document.getElementById("move-player-photos-status");
+  const retryButton = document.getElementById("retry-player-photos");
+  if (!button || !statusEl) return;
+  if (!session || session.role !== "admin") {
+    button.classList.add("hidden");
+    retryButton?.classList.add("hidden");
+    statusEl.classList.add("hidden");
+    return;
+  }
+
+  const BATCH_SIZE = 3;
+  let busy = false;
+  let failedIds = new Set();
+
+  // Players that still keep a big data-URL photo and are not migrated yet.
+  const needsMigration = player => player && typeof player === "object" &&
+    !playerRemotePhotoUrl(player) &&
+    typeof player.photo === "string" && /^data:image\//i.test(player.photo);
+
+  const setStatus = (text, isError = false) => {
+    statusEl.textContent = text || "";
+    statusEl.classList.toggle("hidden", !text);
+    statusEl.classList.toggle("is-error", !!isError);
+  };
+
+  const updateButtons = () => {
+    button.disabled = busy;
+    if (retryButton) {
+      retryButton.disabled = busy;
+      retryButton.classList.toggle("hidden", busy || failedIds.size === 0);
+    }
+  };
+
+  const migrate = async candidates => {
+    busy = true;
+    failedIds = new Set();
+    updateButtons();
+    const total = candidates.length;
+    let moved = 0;
+    let failed = 0;
+
+    for (let i = 0; i < candidates.length; i += BATCH_SIZE) {
+      const batch = candidates.slice(i, i + BATCH_SIZE);
+      for (const player of batch) {
+        try {
+          const { photoUrl, thumbUrl } = await uploadPlayerPhotoPair(player.id, player.photo);
+          player.photoUrl = photoUrl;
+          player.thumbUrl = thumbUrl || "";
+          player.photo = ""; // only after the upload succeeded
+          moved++;
+        } catch (error) {
+          console.error(`Could not move the photo for ${player.name || player.id} to storage.`, error);
+          failed++;
+          failedIds.add(String(player.id));
+        }
+      }
+      saveDB(db);
+      renderList("players", playerItem);
+      setStatus(`Moving photos… ${Math.min(i + BATCH_SIZE, total)} / ${total} (${moved} moved, ${failed} failed)`, failed > 0);
+    }
+
+    busy = false;
+    updateButtons();
+    setStatus(`Done: ${moved} moved, ${failed} failed${failed ? ". Use Retry to try the failed photos again." : "."}`, failed > 0);
+  };
+
+  button.addEventListener("click", async () => {
+    if (busy) return;
+    const targets = (Array.isArray(db.players) ? db.players : []).filter(needsMigration);
+    if (!targets.length) {
+      setStatus("All player photos are already in storage. Nothing to move.");
+      return;
+    }
+    if (!window.confirm(`Back up the app_state row first (Supabase → Table editor → app_state).\n\nMove ${targets.length} player photo(s) to Supabase Storage now?`)) return;
+    if (!(sbClient || await getSupabaseClient())) {
+      setStatus("Supabase is unavailable. Check the connection and retry.", true);
+      return;
+    }
+    await migrate(targets);
+  });
+
+  retryButton?.addEventListener("click", async () => {
+    if (busy) return;
+    const targets = (Array.isArray(db.players) ? db.players : [])
+      .filter(player => needsMigration(player) && failedIds.has(String(player.id)));
+    if (!targets.length) {
+      setStatus("No failed photos to retry.");
+      return;
+    }
+    await migrate(targets);
+  });
+
+  updateButtons();
+}
+
 // One-time event wiring — runs exactly once per page load (re-binding would
 // duplicate handlers and inject extra floating "+" buttons).
 function bindStaticUI() {
@@ -8193,6 +8558,7 @@ function bindStaticUI() {
   bindListSection("players", ["name", "role", "basePrice", "team", "iconFor", "captainFor"], playerItem);
   bindListSection("links", ["title", "url"], linkItem);
   bindListSection("notes", ["text"], noteItem, myNotes);
+  initializePlayerPhotoMigration();
 }
 
 function getOwnerTeam() {

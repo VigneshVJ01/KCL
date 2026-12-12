@@ -30,6 +30,63 @@ let appStateSnapshotLoading = true;
 let registrationRowsMemoryCache = null;
 let tournamentRegistrationStateLoading = true;
 const REGISTRATION_CACHE_KEY = "kclwind_registration_cache_v1";
+const DIRTY_DB_KEY = "kclwind_db_dirty_v1";
+const VALID_SLOTS = new Set(["A", "B", "C", "D"]);
+
+let knownRemoteVersion = null;
+let knownRemoteTs = 0;
+let knownRemoteClient = "";
+let lastRemoteJSON = "";
+let appStateInitialReadSucceeded = false;
+let appStateInitialSyncPromise = null;
+let liveSyncChannel = null;
+let liveSyncRetryTimer = null;
+let liveSyncStarted = false;
+
+function normalizeSlot(slot) {
+  const s = String(slot == null ? "" : slot).trim().toUpperCase();
+  return VALID_SLOTS.has(s) ? s : "";
+}
+
+function ensureDbMeta(targetDb) {
+  if (!targetDb || typeof targetDb !== "object") return { version: 0 };
+  const current = targetDb.meta && typeof targetDb.meta === "object" ? targetDb.meta : {};
+  const ver = Number(current.version);
+  targetDb.meta = { ...current, version: Number.isFinite(ver) && ver >= 0 ? ver : 0 };
+  return targetDb.meta;
+}
+
+function getPendingLocalWrite() {
+  try {
+    const raw = localStorage.getItem(DIRTY_DB_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasPendingLocalWrite(role = null) {
+  const pending = getPendingLocalWrite();
+  if (!pending) return false;
+  if (role && pending.role !== role) return false;
+  return true;
+}
+
+function markPendingLocalWrite(role, ts) {
+  try {
+    localStorage.setItem(DIRTY_DB_KEY, JSON.stringify({
+      role: String(role || ""),
+      ts: Number(ts) || Date.now(),
+      client: CLIENT_ID,
+    }));
+  } catch {}
+}
+
+function clearPendingLocalWrite() {
+  try { localStorage.removeItem(DIRTY_DB_KEY); } catch {}
+}
 
 function loadScript(src) {
   return new Promise((resolve, reject) => {
@@ -88,48 +145,134 @@ function fmtPoints(n) {
   return `${points.toLocaleString("en-IN")} ${points === 1 ? "pt" : "pts"}`;
 }
 
+function applyAuthoritativeRemoteData(data, { render = true } = {}) {
+  if (!data || typeof data !== "object") return false;
+  const preserveOwnerNotes = session?.role === "owner" && hasPendingLocalWrite("owner");
+  const ownerId = session?.email || session?.name || "";
+  const preservedOwnerNotes = preserveOwnerNotes
+    ? (Array.isArray(db.notes) ? db.notes : []).filter(n => n && n.owner === ownerId)
+    : [];
+
+  const tomb = new Set(mergeTombstones(db.deletedMatches, data.deletedMatches));
+  Object.keys(data).forEach(k => {
+    if (k === "_ts" || k === "_client") return; // write metadata — handled below
+    if (k === "matches") db.matches = mergeMatches(db.matches, data.matches, tomb);
+    else if (k === "deletedMatches") db.deletedMatches = [...tomb];
+    else if (k === "notes" && preserveOwnerNotes) {
+      const remoteOthers = (Array.isArray(data.notes) ? data.notes : []).filter(n => n && n.owner !== ownerId);
+      db.notes = [...remoteOthers, ...preservedOwnerNotes];
+    } else if (k in db) db[k] = data[k];
+  });
+  if (!Array.isArray(data.tournaments) && data.tournament && typeof data.tournament === "object") {
+    db.tournaments = [];
+  }
+  ensureDbMeta(db);
+  if (data.meta && typeof data.meta === "object") {
+    const v = Number(data.meta.version);
+    if (Number.isFinite(v) && v >= 0) db.meta.version = v;
+  }
+  if (data._ts) db._ts = Number(data._ts) || db._ts || 0;
+  knownRemoteVersion = Number(data.meta?.version) || 0;
+  knownRemoteTs = Number(data._ts) || 0;
+  knownRemoteClient = String(data._client || "");
+  lastRemoteJSON = JSON.stringify(data);
+  remoteSnapshot = db;
+
+  normalizeTournaments();
+  normalizePlayerTeams();
+  try { localStorage.setItem(DB_KEY, JSON.stringify(db)); } catch {}
+  if (render) {
+    renderList("teams", teamItem);
+    renderList("players", playerItem);
+    renderMyTeamSection(getOwnerTeam());
+    refreshMountedThumbnailsFromDB();
+    const playersForm = document.getElementById("players-form");
+    if (!playersForm || playersForm.classList.contains("hidden")) refreshPlayerRoleSelects(null);
+    observeMatchCelebrations(db.matches);
+    updateRequiredRunsTracker();
+    window.__renderMatch?.();
+    window.__renderMatches?.();
+    window.__renderStandings?.();
+    window.__renderTournamentCards?.();
+    window.__renderRegistrationSettings?.();
+    window.__renderLiveAuctionSquad?.();
+  }
+  return true;
+}
+
+async function fetchLatestAppStateFromSupabase(timeoutMs = 8000) {
+  const client = sbClient || await getSupabaseClient();
+  if (!client) return { ok: false, data: null, reason: "Supabase is unavailable. Check the connection and retry." };
+  let timer;
+  const req = client.from("app_state").select("data").eq("id", 1).maybeSingle();
+  const res = await Promise.race([
+    req,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Timed out loading latest app_state.")), timeoutMs);
+    }),
+  ]).finally(() => clearTimeout(timer));
+  if (res.error) throw res.error;
+  return { ok: true, data: res.data?.data || null };
+}
+
 async function initRemoteDB() {
   let client = null;
   try {
     client = await getSupabaseClient();
-    if (!client) return; // not configured → localStorage only
+    if (!client) return false; // not configured → localStorage only
     const { data, error } = await client
       .from("app_state").select("data").eq("id", 1).maybeSingle();
     if (error) throw error;
+    appStateInitialReadSucceeded = true;
     if (data && data.data) {
-      if (isEmptyDB(data.data) && !isEmptyDB(db)) {
-        // Remote got wiped (e.g. empty seed from a fresh device) but this
+      const remoteData = data.data;
+      const remoteVer = Number(remoteData.meta?.version) || 0;
+      const localVer = Number(db.meta?.version) || 0;
+      const pendingAdminWrite = session?.role === "admin" && hasPendingLocalWrite("admin");
+
+      if (isEmptyDB(remoteData) && !isEmptyDB(db) && session?.role === "admin") {
+        // Remote got wiped (e.g. empty seed from a fresh device) but admin
         // browser still has data → restore remote from local.
-        await client.from("app_state").upsert({ id: 1, data: db });
+        ensureDbMeta(db);
+        const { error: restoreErr } = await client.from("app_state").upsert({ id: 1, data: db });
+        if (!restoreErr) {
+          knownRemoteVersion = Number(db.meta?.version) || 0;
+          knownRemoteTs = Number(db._ts) || 0;
+          knownRemoteClient = String(db._client || CLIENT_ID);
+          clearPendingLocalWrite();
+        }
         remoteSnapshot = db;
-      } else if (data.data._ts && (db._ts || 0) > data.data._ts && !isEmptyDB(db)) {
-        // Remote is older than our last local save, and local actually has
-        // records → local wins. An empty browser must not wipe the shared DB.
-        await client.from("app_state").upsert({ id: 1, data: db });
+      } else if (pendingAdminWrite && remoteData._ts && (db._ts || 0) > remoteData._ts &&
+          remoteVer <= localVer && !isEmptyDB(db)) {
+        // Remote is older than admin's unsynced local save → local wins.
+        ensureDbMeta(db);
+        const { error: pushErr } = await client.from("app_state").upsert({ id: 1, data: db });
+        if (!pushErr) {
+          knownRemoteVersion = Number(db.meta?.version) || 0;
+          knownRemoteTs = Number(db._ts) || 0;
+          knownRemoteClient = String(db._client || CLIENT_ID);
+          clearPendingLocalWrite();
+        }
         remoteSnapshot = db;
       } else {
-        const tomb = new Set(mergeTombstones(db.deletedMatches, data.data.deletedMatches));
-        Object.keys(data.data).forEach(k => {
-          if (k === "_ts" || k === "_client") return; // write metadata — keep our own
-          if (k === "matches") db.matches = mergeMatches(db.matches, data.data.matches, tomb);
-          else if (k === "deletedMatches") db.deletedMatches = [...tomb];
-          else if (k in db) db[k] = data.data[k];
-        });
-        if (!Array.isArray(data.data.tournaments) && data.data.tournament &&
-            typeof data.data.tournament === "object") {
-          db.tournaments = [];
-        }
-        if (data.data._ts) db._ts = Math.max(db._ts || 0, data.data._ts);
-        // Heal remote if local had matches remote was missing
-        if ((db.matches || []).length !== (data.data.matches || []).length) {
+        const beforeMatchesLen = (db.matches || []).length;
+        applyAuthoritativeRemoteData(remoteData, { render: false });
+        // Heal remote if admin had matches remote was missing
+        if (session?.role === "admin" && beforeMatchesLen > (remoteData.matches || []).length &&
+            (db.matches || []).length !== (remoteData.matches || []).length) {
           client.from("app_state").upsert({ id: 1, data: db }).then(() => {});
         }
-        remoteSnapshot = db;
       }
-    } else if (!isEmptyDB(db)) {
-      // No remote row yet — seed it, but ONLY if local actually has data
-      // (prevents a fresh device from wiping the shared DB with emptiness).
-      await client.from("app_state").upsert({ id: 1, data: db });
+    } else if (!isEmptyDB(db) && session?.role === "admin") {
+      // No remote row yet — seed it from admin only.
+      ensureDbMeta(db);
+      const { error: seedErr } = await client.from("app_state").upsert({ id: 1, data: db });
+      if (!seedErr) {
+        knownRemoteVersion = Number(db.meta?.version) || 0;
+        knownRemoteTs = Number(db._ts) || 0;
+        knownRemoteClient = String(db._client || CLIENT_ID);
+        clearPendingLocalWrite();
+      }
       remoteSnapshot = db;
     }
     if (document.getElementById("tournaments-list") ||
@@ -140,13 +283,11 @@ async function initRemoteDB() {
         console.warn("Could not reconcile tournament registration state.", error);
       }
     }
-    // Cache the merged snapshot locally so the next visit paints instantly
-    // from this cache — no network wait; the remote is still re-checked
-    // in the background and will overwrite the cache if it is newer.
     try { localStorage.setItem(DB_KEY, JSON.stringify(db)); } catch {}
+    return true;
   } catch (e) {
     console.warn("Supabase unavailable — using local storage only.", e);
-    sbClient = null;
+    return false;
   }
 }
 
@@ -172,6 +313,7 @@ if (session.role !== "owner" && isOwnerOnlyPage) {
 }
 
 const defaultDB = {
+  meta: { version: 0 },
   tournament: { name: "", ground: "", datetime: "" },
   tournaments: [],
   auction: { name: "", datetime: "", tournament: "", live: false, liveAt: null, soldPlayers: [], unsoldPlayers: [] },
@@ -208,29 +350,123 @@ const CLIENT_ID = (() => {
 let upsertTimer = null;    // debounce: rapid balls coalesce into ONE write
 let upsertBusy = false;    // serialize: only one write in flight at a time
 let upsertQueued = false;  // a newer state arrived while a write was in flight
+let activeRemoteWrites = 0;
+let remoteWriteQueue = Promise.resolve();
+let debouncedSaveWaiters = [];
 
-function pushRemote() {
-  if (!sbClient) return;
-  if (upsertBusy) { upsertQueued = true; return; }
-  upsertBusy = true;
+async function pushRemoteOnce({ checkStale = false, expectedVersion = null, expectedTs = 0 } = {}) {
+  let client = null;
+  try {
+    client = sbClient || await getSupabaseClient();
+  } catch (error) {
+    return { ok: false, error };
+  }
+  if (!client) {
+    return { ok: false, reason: "Supabase is unavailable. Check the connection and retry." };
+  }
+
+  let currentRemoteVer = knownRemoteVersion ?? 0;
+  if (checkStale) {
+    const { data: currentRow, error: readErr } = await client
+      .from("app_state").select("data").eq("id", 1).maybeSingle();
+    if (readErr) return { ok: false, error: readErr };
+    const remoteData = currentRow?.data && typeof currentRow.data === "object" ? currentRow.data : null;
+    if (remoteData) {
+      const remoteVer = Number(remoteData.meta?.version) || 0;
+      const remoteTs = Number(remoteData._ts) || 0;
+      const remoteClient = String(remoteData._client || "");
+      const expVer = expectedVersion != null ? Number(expectedVersion) : (knownRemoteVersion ?? 0);
+      const expTs = Number(expectedTs) || knownRemoteTs || 0;
+      currentRemoteVer = Math.max(currentRemoteVer, remoteVer);
+      const versionStale = remoteVer > expVer;
+      const tsStale = remoteClient && remoteClient !== CLIENT_ID && (
+        (expTs > 0 && remoteTs > expTs) ||
+        (knownRemoteVersion === null && !isEmptyDB(remoteData) && expTs === 0)
+      );
+      if (versionStale || tsStale) {
+        return { ok: false, stale: true, remoteData };
+      }
+    }
+  }
+
   const payload = JSON.parse(JSON.stringify(db)); // exact snapshot of the latest state
-  const done = () => { upsertBusy = false; if (upsertQueued) { upsertQueued = false; pushRemote(); } };
-  sbClient.from("app_state").upsert({ id: 1, data: payload }).then(done, done);
+  ensureDbMeta(payload);
+  payload.meta.version = Math.max(Number(payload.meta.version) || 0, currentRemoteVer + 1);
+  ensureDbMeta(db);
+  db.meta.version = payload.meta.version;
+  try { localStorage.setItem(DB_KEY, JSON.stringify(db)); } catch {}
+
+  const { error } = await client.from("app_state").upsert({ id: 1, data: payload });
+  if (error) return { ok: false, error };
+
+  knownRemoteVersion = payload.meta.version;
+  knownRemoteTs = Number(payload._ts) || Date.now();
+  knownRemoteClient = String(payload._client || CLIENT_ID);
+  lastRemoteJSON = JSON.stringify(payload);
+  clearPendingLocalWrite();
+  return { ok: true, payload };
 }
 
-function saveDB(db) {
+function enqueueRemotePush(options = {}) {
+  activeRemoteWrites++;
+  upsertBusy = true;
+  const run = async () => {
+    try {
+      return await pushRemoteOnce(options);
+    } finally {
+      activeRemoteWrites = Math.max(0, activeRemoteWrites - 1);
+      upsertBusy = activeRemoteWrites > 0;
+    }
+  };
+  const next = remoteWriteQueue.then(run, run);
+  remoteWriteQueue = next.catch(() => ({ ok: false }));
+  return next;
+}
+
+function pushRemote() {
+  if (upsertBusy) { upsertQueued = true; return; }
+  const waiters = debouncedSaveWaiters;
+  debouncedSaveWaiters = [];
+  enqueueRemotePush().then(result => {
+    waiters.forEach(resolve => resolve(result));
+    if (upsertQueued) {
+      upsertQueued = false;
+      pushRemote();
+    }
+  });
+}
+
+function saveDB(targetDb, options = {}) {
   // Stamp WHO wrote it and WHEN so receivers can ignore this device's echo and
-  // never let an older snapshot overwrite a newer local one (last-write-wins).
-  db._client = CLIENT_ID;
-  db._ts = Date.now();
-  localStorage.setItem(DB_KEY, JSON.stringify(db));
-  if (sbClient) {
+  // guard against stale writes.
+  const meta = ensureDbMeta(targetDb);
+  const nextVersion = Math.max(Number(meta.version) || 0, knownRemoteVersion ?? 0) + 1;
+  targetDb.meta = { ...meta, version: nextVersion };
+  targetDb._client = CLIENT_ID;
+  targetDb._ts = Date.now();
+  localStorage.setItem(DB_KEY, JSON.stringify(targetDb));
+  markPendingLocalWrite(session?.role, targetDb._ts);
+
+  if (options && options.immediate) {
+    clearTimeout(upsertTimer);
+    upsertTimer = null;
+    upsertQueued = false;
+    const pendingWaiters = debouncedSaveWaiters;
+    debouncedSaveWaiters = [];
+    const p = enqueueRemotePush(options);
+    p.then(res => pendingWaiters.forEach(resolve => resolve(res)));
+    return p;
+  }
+
+  return new Promise(resolve => {
+    debouncedSaveWaiters.push(resolve);
     clearTimeout(upsertTimer);
     upsertTimer = setTimeout(pushRemote, 300); // ~300ms debounce
-  }
+  });
 }
 
 const db = loadDB();
+ensureDbMeta(db);
 let liveAuctionRevision = 0;
 let liveAuctionRevisionInitialized = false;
 let liveAuctionWriteQueue = Promise.resolve();
@@ -385,10 +621,32 @@ async function subscribeAuctionLiveStatus() {
   }
 }
 
+let liveAuctionSyncStarted = false;
+
 function startAuctionLiveStatusSync() {
+  if (liveAuctionSyncStarted) return;
+  liveAuctionSyncStarted = true;
   refreshAuctionLiveStatus();
   subscribeAuctionLiveStatus();
-  setInterval(refreshAuctionLiveStatus, 3000);
+  const isTeamsPage = !!document.getElementById("teams-list") && !document.getElementById("ao-exit");
+  if (isTeamsPage) {
+    let idleTicks = 0;
+    setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      if (isAuctionLive()) {
+        idleTicks = 0;
+        refreshAuctionLiveStatus();
+      } else {
+        idleTicks++;
+        if (idleTicks >= 2) {
+          idleTicks = 0;
+          refreshAuctionLiveStatus();
+        }
+      }
+    }, 2000);
+  } else {
+    setInterval(refreshAuctionLiveStatus, 3000);
+  }
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") refreshAuctionLiveStatus();
   });
@@ -438,24 +696,40 @@ function stopLiveAuctionKeepalive() {
   liveAuctionKeepaliveTimer = null;
 }
 
+function sortTeamSquad(players, teamId, data = db) {
+  const soldOrder = new Map();
+  const soldIds = Array.isArray(data?.auction?.soldPlayers) ? data.auction.soldPlayers : [];
+  soldIds.forEach((id, idx) => {
+    if (id != null) soldOrder.set(String(id), idx);
+  });
+  return (Array.isArray(players) ? players : []).slice().sort((a, b) => {
+    const rank = player => playerIsCaptainOf(player, teamId) ? 0
+      : playerIsIconOf(player, teamId) ? 1 : 2;
+    const ra = rank(a);
+    const rb = rank(b);
+    if (ra !== rb) return ra - rb;
+    if (ra === 2) {
+      const sa = soldOrder.has(String(a?.id)) ? soldOrder.get(String(a.id)) : -1;
+      const sb = soldOrder.has(String(b?.id)) ? soldOrder.get(String(b.id)) : -1;
+      if (sa !== sb) return sa - sb;
+    }
+    return 0;
+  });
+}
+
 function buildLiveAuctionSquads() {
   const squads = {};
   (Array.isArray(db.teams) ? db.teams : []).forEach(team => {
     if (!team || team.id == null) return;
     const teamId = String(team.id);
-    const rows = getTeamSquad(team.name)
-      .slice()
-      .sort((a, b) => {
-        const rank = player => playerIsCaptainOf(player, team.id) ? 0
-          : playerIsIconOf(player, team.id) ? 1 : 2;
-        return rank(a) - rank(b);
-      })
+    const rows = sortTeamSquad(getTeamSquad(team.name), team.id, db)
       .map(player => {
         const type = playerIsCaptainOf(player, team.id) ? "captain"
           : playerIsIconOf(player, team.id) ? "icon" : "player";
         return {
           id: player.id,
           name: player.name || "",
+          role: player.role || "Player",
           type,
           price: type === "player" ? (Number(player.soldPrice) || 0) : 0,
         };
@@ -2479,6 +2753,10 @@ function renderList(key, renderItem, filter) {
         const squadSource = getTeamSquadSource(team);
         const nextSig = teamCardSignature(team, squadSource);
         if (existing.dataset.teamSig === nextSig) return existing;
+        if (existing.dataset.teamMetaSig === teamMetaSignature(team)) {
+          updateTeamCardInPlace(existing, team, squadSource);
+          return existing;
+        }
       }
       return renderItem(team);
     });
@@ -2562,6 +2840,175 @@ function fileToDataURL(file, maxSize = 800, quality = 0.8) {
     img.onerror = reject;
     img.src = url;
   });
+}
+
+function getTeamsSlotStatusHost() {
+  const existing = document.getElementById("teams-slot-status");
+  if (existing) return existing;
+  const teamsSection = document.getElementById("teams");
+  if (!teamsSection) return null;
+  const host = document.createElement("div");
+  host.id = "teams-slot-status";
+  host.className = "hidden";
+  host.setAttribute("role", "status");
+  host.setAttribute("aria-live", "polite");
+  const head = teamsSection.querySelector(".section-head");
+  if (head) head.insertAdjacentElement("afterend", host);
+  else teamsSection.prepend(host);
+  return host;
+}
+
+function showTeamsSlotStatus(message, kind = "info", onRetry = null) {
+  const host = getTeamsSlotStatusHost();
+  if (!host) {
+    if (message) showToast(message);
+    return;
+  }
+  if (!message || kind === "clear") {
+    host.className = "hidden";
+    host.removeAttribute("style");
+    host.replaceChildren();
+    return;
+  }
+  if (kind === "error") {
+    host.className = "registrations-load-error";
+    host.removeAttribute("style");
+    const text = document.createElement("span");
+    text.textContent = message;
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "btn btn-edit";
+    retryBtn.textContent = "Retry";
+    retryBtn.addEventListener("click", async () => {
+      if (!onRetry) return;
+      retryBtn.disabled = true;
+      retryBtn.textContent = "Retrying…";
+      try {
+        await onRetry();
+      } finally {
+        if (retryBtn.isConnected) {
+          retryBtn.disabled = false;
+          retryBtn.textContent = "Retry";
+        }
+      }
+    });
+    host.replaceChildren(text, retryBtn);
+    return;
+  }
+  host.className = "";
+  host.style.cssText = kind === "success"
+    ? "margin:4px 0 12px;font-size:.84rem;font-weight:700;color:var(--green);"
+    : "margin:4px 0 12px;font-size:.84rem;font-weight:600;color:var(--muted);";
+  host.textContent = message;
+  if (kind === "success") showToast(message);
+}
+
+function applyTeamSlotChangeToDB(slotChange) {
+  if (!Array.isArray(db.teams)) db.teams = [];
+  const teamId = String(slotChange.teamId || "");
+  const targetSlot = normalizeSlot(slotChange.targetSlot);
+  const previousSlot = normalizeSlot(slotChange.previousSlot);
+  const teamData = { ...slotChange.teamData, slot: targetSlot };
+  let targetTeam = db.teams.find(t => t && String(t.id) === teamId) || null;
+  let swappedTeam = null;
+
+  if (targetSlot) {
+    const occupant = db.teams.find(t => t && String(t.id) !== teamId && normalizeSlot(t.slot) === targetSlot);
+    if (occupant) {
+      const canReturnPrevious = previousSlot && previousSlot !== targetSlot &&
+        !db.teams.some(t => t && String(t.id) !== teamId && String(t.id) !== String(occupant.id) &&
+          normalizeSlot(t.slot) === previousSlot);
+      occupant.slot = canReturnPrevious ? previousSlot : "";
+      swappedTeam = occupant;
+    }
+  }
+
+  if (targetTeam) {
+    Object.assign(targetTeam, teamData);
+  } else if (slotChange.isNew) {
+    targetTeam = { id: teamId, ...teamData };
+    db.teams.push(targetTeam);
+  }
+
+  normalizePlayerTeams();
+  const expectedSlots = new Map();
+  if (targetTeam) expectedSlots.set(String(targetTeam.id), normalizeSlot(targetTeam.slot));
+  if (swappedTeam) expectedSlots.set(String(swappedTeam.id), normalizeSlot(swappedTeam.slot));
+  if (!swappedTeam && slotChange.occupyingTeamId) {
+    const prevOcc = db.teams.find(t => t && String(t.id) === String(slotChange.occupyingTeamId));
+    if (prevOcc) expectedSlots.set(String(prevOcc.id), normalizeSlot(prevOcc.slot));
+  }
+  return { expectedSlots, targetTeam, swappedTeam };
+}
+
+function verifyExpectedSlots(remoteTeams, expectedSlots) {
+  if (!Array.isArray(remoteTeams)) return false;
+  for (const [teamId, expectedSlot] of expectedSlots.entries()) {
+    const found = remoteTeams.find(t => t && String(t.id) === String(teamId));
+    if (!found) return false;
+    if (normalizeSlot(found.slot) !== normalizeSlot(expectedSlot)) return false;
+  }
+  return true;
+}
+
+async function saveSlotsWithConfirmation(slotChange, baseVersion, baseTs, initialExpectedSlots) {
+  let attemptVersion = baseVersion;
+  let attemptTs = baseTs;
+  let expectedSlots = initialExpectedSlots;
+  showTeamsSlotStatus("Saving slots…", "saving");
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const res = await saveDB(db, {
+        immediate: true,
+        checkStale: true,
+        expectedVersion: attemptVersion,
+        expectedTs: attemptTs,
+      });
+      if (res?.stale && res.remoteData) {
+        applyAuthoritativeRemoteData(res.remoteData, { render: false });
+        const reapplied = applyTeamSlotChangeToDB(slotChange);
+        expectedSlots = reapplied.expectedSlots;
+        attemptVersion = Number(res.remoteData.meta?.version) || 0;
+        attemptTs = Number(res.remoteData._ts) || 0;
+        continue;
+      }
+      if (!res?.ok) {
+        throw res?.error || new Error(res?.reason || "Could not save slots to app_state.");
+      }
+
+      const client = sbClient || await getSupabaseClient();
+      if (!client) throw new Error("Supabase is unavailable. Check the connection and retry.");
+      const { data: verifyRow, error: verifyErr } = await client
+        .from("app_state").select("data").eq("id", 1).maybeSingle();
+      if (verifyErr) throw verifyErr;
+      const remoteTeams = verifyRow?.data?.teams;
+      if (!verifyExpectedSlots(remoteTeams, expectedSlots)) {
+        throw new Error("Could not verify slot assignments in app_state.");
+      }
+
+      applyAuthoritativeRemoteData(verifyRow.data, { render: false });
+      renderList("teams", teamItem);
+      window.__renderMatches?.(true);
+      showTeamsSlotStatus("Slots saved", "success");
+      return true;
+    }
+    throw new Error("Could not save slots after concurrent updates. Please retry.");
+  } catch (error) {
+    console.warn("Slot save confirmation failed.", error);
+    clearPendingLocalWrite();
+    showTeamsSlotStatus(
+      `Could not confirm slots saved: ${error?.message || "Please retry."}`,
+      "error",
+      async () => {
+        const retryBaseVersion = knownRemoteVersion !== null ? knownRemoteVersion : (Number(db.meta?.version) || 0);
+        const retryBaseTs = knownRemoteTs || Number(db._ts) || 0;
+        const applied = applyTeamSlotChangeToDB(slotChange);
+        renderList("teams", teamItem);
+        await saveSlotsWithConfirmation(slotChange, retryBaseVersion, retryBaseTs, applied.expectedSlots);
+      }
+    );
+    return false;
+  }
 }
 
 function bindListSection(key, fields, renderItem, filter) {
@@ -2760,6 +3207,9 @@ function bindListSection(key, fields, renderItem, filter) {
     }
 
     // Team roles and photos are derived from player records; the team form only edits team metadata.
+    let slotChangeToConfirm = null;
+    const baseVersionForSave = knownRemoteVersion !== null ? knownRemoteVersion : (Number(db.meta?.version) || 0);
+    const baseTsForSave = knownRemoteTs || Number(db._ts) || 0;
     if (key === "teams") {
       teamBeingEdited = editingId
         ? db.teams.find(team => String(team.id) === String(editingId))
@@ -2777,15 +3227,31 @@ function bindListSection(key, fields, renderItem, filter) {
           ? String(teamBeingEdited.tournamentId || "")
           : "";
 
+      data.slot = normalizeSlot(data.slot);
+      const previousSlot = normalizeSlot(teamBeingEdited?.slot);
       const occupyingTeam = data.slot
-        ? db.teams.find(team => String(team.id) !== String(editingId) && team.slot === data.slot)
+        ? db.teams.find(team => String(team.id) !== String(editingId) && normalizeSlot(team.slot) === data.slot)
         : null;
       if (occupyingTeam && !await confirmSlotSwap(data.slot, occupyingTeam.name || "Unnamed team")) return;
-      if (occupyingTeam) occupyingTeam.slot = teamBeingEdited?.slot || "";
-      if (teamBeingEdited && teamBeingEdited.slot !== data.slot) {
+      if (occupyingTeam) occupyingTeam.slot = previousSlot;
+      if (teamBeingEdited && previousSlot !== data.slot) {
         showToast("Changing slots only affects fixtures that are not yet added.");
       } else if (occupyingTeam) {
         showToast("Changing slots only affects fixtures that are not yet added.");
+      }
+      const slotTouched = editingId
+        ? (previousSlot !== data.slot || !!occupyingTeam || data.slot !== "")
+        : (data.slot !== "" || !!occupyingTeam);
+      if (slotTouched) {
+        slotChangeToConfirm = {
+          isNew: !editingId,
+          teamId: editingId ? String(editingId) : "",
+          teamData: { ...data },
+          targetSlot: data.slot,
+          previousSlot,
+          occupyingTeamId: occupyingTeam ? String(occupyingTeam.id) : "",
+          occupyingTeamSlot: occupyingTeam ? normalizeSlot(occupyingTeam.slot) : "",
+        };
       }
     }
 
@@ -2861,7 +3327,7 @@ function bindListSection(key, fields, renderItem, filter) {
 
     let savedItem = null;
     if (editingId) {
-      const idx = db[key].findIndex(i => i.id === editingId);
+      const idx = db[key].findIndex(i => String(i.id) === String(editingId));
       if (idx > -1) {
         db[key][idx] = { ...db[key][idx], ...data };
         savedItem = db[key][idx];
@@ -2910,6 +3376,24 @@ function bindListSection(key, fields, renderItem, filter) {
       setPlayerIconTeam(savedItem, teamForReference(data.iconTeamId || data.iconFor));
     }
     if (key === "teams" || key === "players") normalizePlayerTeams();
+    if (key === "teams" && slotChangeToConfirm && savedItem) {
+      slotChangeToConfirm.teamId = String(savedItem.id);
+      const expectedSlots = new Map();
+      expectedSlots.set(String(savedItem.id), normalizeSlot(savedItem.slot));
+      if (slotChangeToConfirm.occupyingTeamId) {
+        const occ = db.teams.find(t => t && String(t.id) === slotChangeToConfirm.occupyingTeamId);
+        expectedSlots.set(slotChangeToConfirm.occupyingTeamId, normalizeSlot(occ?.slot));
+      }
+      renderList(key, renderItem, filter);
+      form.classList.add("hidden");
+      listEl.classList.remove("hidden");
+      releaseTeamLogoPreviewObjectUrl();
+      if (teamLogoInput) teamLogoInput.value = "";
+      editingId = null;
+      clearPlayerRoleError();
+      saveSlotsWithConfirmation(slotChangeToConfirm, baseVersionForSave, baseTsForSave, expectedSlots);
+      return;
+    }
     saveDB(db);
     renderList(key, renderItem, filter);
     form.classList.add("hidden");
@@ -2975,6 +3459,8 @@ function bindListSection(key, fields, renderItem, filter) {
           input.value = item.captainTeamId || item.captainFor || "";
         } else if (key === "players" && f === "iconFor") {
           input.value = item.iconTeamId || item.iconFor || "";
+        } else if (key === "teams" && f === "slot") {
+          input.value = normalizeSlot(item[f]);
         } else {
           input.value = item[f] ?? "";
         }
@@ -3002,13 +3488,14 @@ function bindListSection(key, fields, renderItem, filter) {
 
 /* ---------- Renderers ---------- */
 
-function getTeamSquadSource(team) {
+function getTeamSquadSource(team, liveStatusOverride = null) {
   const t = team && typeof team === "object" ? team : {};
   const teamName = String(t.name || "");
   const teamId = String(t.id ?? "");
-  const liveSquads = isAuctionLive() && liveAuctionRowReadable &&
-    liveAuctionRow?.squads && typeof liveAuctionRow.squads === "object" && !Array.isArray(liveAuctionRow.squads)
-    ? liveAuctionRow.squads
+  const statusObj = liveStatusOverride || (liveAuctionRowReadable ? liveAuctionRow : null);
+  const liveSquads = isAuctionLive() && statusObj?.squads &&
+    typeof statusObj.squads === "object" && !Array.isArray(statusObj.squads)
+    ? statusObj.squads
     : null;
   if (liveSquads && Object.prototype.hasOwnProperty.call(liveSquads, teamId)) {
     const entry = liveSquads[teamId];
@@ -3020,24 +3507,24 @@ function getTeamSquadSource(team) {
         id: row?.id ?? dbPlayer?.id ?? "",
         name: String(row?.name || dbPlayer?.name || ""),
         photo: dbPlayer ? (dbPlayer.photo || "") : undefined,
-        role: dbPlayer?.role || (rowType === "captain" ? "Captain" : rowType === "icon" ? "Icon" : "Player"),
+        role: String(row?.role || dbPlayer?.role || "Player"),
         isCaptain: rowType === "captain" || (dbPlayer ? playerIsCaptainOf(dbPlayer, t.id) : false),
         isIcon: rowType === "icon" || (dbPlayer ? playerIsIconOf(dbPlayer, t.id) : false),
         price: rowType === "captain" || rowType === "icon" ? 0 : (Number(row?.price) || 0),
       };
     });
     const count = entry && Number.isFinite(Number(entry.count)) ? Number(entry.count) : rows.length;
-    return { pending: false, fromLive: true, count, rows };
+    const remaining = entry && Number.isFinite(Number(entry.remaining))
+      ? Number(entry.remaining)
+      : remainingPurse(db, t);
+    return { pending: false, fromLive: true, count, remaining, rows };
   }
 
   const hasCachedPlayers = Array.isArray(db.players) && db.players.length > 0;
   if (appStateSnapshotLoading && !hasCachedPlayers) {
-    return { pending: true, fromLive: false, count: 0, rows: [] };
+    return { pending: true, fromLive: false, count: 0, remaining: remainingPurse(db, t), rows: [] };
   }
-  const squadRank = p => playerIsCaptainOf(p, t.id) ? 0 : playerIsIconOf(p, t.id) ? 1 : 2;
-  const rows = getTeamSquad(teamName)
-    .slice()
-    .sort((a, b) => squadRank(a) - squadRank(b))
+  const rows = sortTeamSquad(getTeamSquad(teamName), t.id, db)
     .map(p => ({
       id: p.id,
       name: p.name || "",
@@ -3047,20 +3534,17 @@ function getTeamSquadSource(team) {
       isIcon: playerIsIconOf(p, t.id),
       price: Number(p.soldPrice) || 0,
     }));
-  return { pending: false, fromLive: false, count: rows.length, rows };
+  return { pending: false, fromLive: false, count: rows.length, remaining: remainingPurse(db, t), rows };
 }
 
-function teamCardSignature(team, squadSource) {
+function teamMetaSignature(team) {
   const t = team && typeof team === "object" ? team : {};
   const captainPlayer = teamCaptainPlayer(t);
   const iconPlayer = teamIconPlayer(t);
-  const rowsSig = (squadSource?.rows || [])
-    .map(r => `${r.id}:${r.name}:${r.isCaptain ? 1 : 0}:${r.isIcon ? 1 : 0}:${r.price}:${r.role}:${playerPhotoSignature(r.photo)}`)
-    .join("|");
   return [
     String(t.id ?? ""),
     String(t.name || ""),
-    String(t.slot || ""),
+    normalizeSlot(t.slot),
     String(t.email || ""),
     String(t.tournament || ""),
     String(t.auction || ""),
@@ -3070,13 +3554,43 @@ function teamCardSignature(team, squadSource) {
     playerPhotoSignature(t.logo),
     String(captainPlayer?.name || ""),
     String(iconPlayer?.name || ""),
+  ].join("::");
+}
+
+function teamCardSignature(team, squadSource) {
+  const rowsSig = (squadSource?.rows || [])
+    .map(r => `${r.id}:${r.name}:${r.isCaptain ? 1 : 0}:${r.isIcon ? 1 : 0}:${r.price}:${r.role}:${playerPhotoSignature(r.photo)}`)
+    .join("|");
+  return [
+    teamMetaSignature(team),
     squadSource?.pending ? "P" : "R",
+    String(squadSource?.remaining ?? 0),
     String(squadSource?.count ?? 0),
     rowsSig,
   ].join("::");
 }
 
-function buildTeamSquadInnerHtml(team, squadSource) {
+function buildTeamSquadRowHtml(teamName, r, index, isNew = false) {
+  const tags = [
+    r.isCaptain && `<span class="role-tag role-captain" title="Captain: ${esc(teamName)}">C</span>`,
+    r.isIcon && `<span class="role-tag role-icon" title="Icon: ${esc(teamName)}">I</span>`,
+  ].filter(Boolean).join("");
+  const thumbHtml = renderPlayerThumbHtml(r.id, r.photo, r.name, {
+    className: "player-thumb",
+    size: 64,
+    clickable: true,
+  });
+  return `
+      <div class="squad-row${isNew ? " row-new" : ""}" data-player-id="${esc(String(r.id ?? ""))}">
+        <span class="squad-number">${index + 1}.</span>
+        ${thumbHtml}
+        <span class="squad-name">${esc(r.name)}${tags}</span>
+        <span class="badge">${esc(r.role || "Player")}</span>
+        <span class="squad-price">${fmtPoints(r.price)}</span>
+      </div>`;
+}
+
+function buildTeamSquadInnerHtml(team, squadSource, newRowIds = null) {
   const teamName = String(team?.name || "");
   if (squadSource.pending) {
     return `<div class="squad-empty" role="status">Loading squad...</div>`;
@@ -3084,25 +3598,89 @@ function buildTeamSquadInnerHtml(team, squadSource) {
   if (!squadSource.rows.length) {
     return `<div class="squad-empty">No players in this squad yet.</div>`;
   }
-  return squadSource.rows.map((r, index) => {
-    const tags = [
-      r.isCaptain && `<span class="role-tag role-captain" title="Captain: ${esc(teamName)}">C</span>`,
-      r.isIcon && `<span class="role-tag role-icon" title="Icon: ${esc(teamName)}">I</span>`,
-    ].filter(Boolean).join("");
-    const thumbHtml = renderPlayerThumbHtml(r.id, r.photo, r.name, {
-      className: "player-thumb",
-      size: 64,
-      clickable: true,
+  return squadSource.rows.map((r, index) =>
+    buildTeamSquadRowHtml(teamName, r, index, !!newRowIds?.has(String(r.id)))
+  ).join("");
+}
+
+function updateTeamCardInPlace(card, team, squadSource, { prevRowIds = null, prevCount = undefined } = {}) {
+  if (!card || !team) return;
+  const teamId = String(team.id ?? "");
+  const teamName = String(team.name || "");
+  const nextSig = teamCardSignature(team, squadSource);
+  if (card.dataset.teamSig === nextSig) return;
+  card.dataset.teamSig = nextSig;
+
+  const pointsEl = card.querySelector("[data-team-points]");
+  if (pointsEl) {
+    pointsEl.textContent = `Purse left ${fmtPoints(squadSource.remaining)}`;
+  }
+
+  const countGroupEl = card.querySelector("[data-team-squad-group]");
+  const countEl = card.querySelector("[data-team-squad-count]");
+  const showCount = !squadSource.pending && squadSource.count > 0;
+  if (countEl) countEl.textContent = `Squad: ${squadSource.count}`;
+  if (countGroupEl) countGroupEl.classList.toggle("hidden", !showCount);
+
+  const squadEl = card.querySelector(".team-squad");
+  if (!squadEl) return;
+  const isOpen = expandedTeamIds.has(teamId) && card.classList.contains("expanded");
+
+  if (!isOpen) {
+    if (countEl && prevCount !== undefined && prevCount !== squadSource.count && showCount) {
+      countEl.classList.remove("is-pulsing");
+      void countEl.offsetWidth;
+      countEl.classList.add("is-pulsing");
+    }
+    squadEl.dataset.squadRendered = "false";
+    return;
+  }
+
+  squadEl.classList.remove("hidden");
+  if (squadSource.pending || !squadSource.rows.length) {
+    squadEl.innerHTML = buildTeamSquadInnerHtml(team, squadSource);
+    squadEl.dataset.squadRendered = squadSource.pending ? "false" : "true";
+    return;
+  }
+
+  const existingRows = Array.from(squadEl.querySelectorAll(".squad-row[data-player-id]"));
+  const canAppend = squadEl.dataset.squadRendered === "true" &&
+    existingRows.length > 0 &&
+    existingRows.length <= squadSource.rows.length &&
+    existingRows.every((el, idx) => el.getAttribute("data-player-id") === String(squadSource.rows[idx].id ?? ""));
+
+  if (canAppend && squadSource.rows.length > existingRows.length) {
+    const fragment = document.createDocumentFragment();
+    const tpl = document.createElement("template");
+    for (let i = existingRows.length; i < squadSource.rows.length; i++) {
+      tpl.innerHTML = buildTeamSquadRowHtml(teamName, squadSource.rows[i], i, true);
+      while (tpl.content.firstChild) fragment.appendChild(tpl.content.firstChild);
+    }
+    squadEl.appendChild(fragment);
+    squadEl.dataset.squadRendered = "true";
+    return;
+  }
+  if (canAppend && squadSource.rows.length === existingRows.length) {
+    existingRows.forEach((rowEl, i) => {
+      const r = squadSource.rows[i];
+      const priceEl = rowEl.querySelector(".squad-price");
+      if (priceEl) priceEl.textContent = fmtPoints(r.price);
+      const badgeEl = rowEl.querySelector(".badge");
+      if (badgeEl) badgeEl.textContent = r.role || "Player";
     });
-    return `
-      <div class="squad-row">
-        <span class="squad-number">${index + 1}.</span>
-        ${thumbHtml}
-        <span class="squad-name">${esc(r.name)}${tags}</span>
-        <span class="badge">${esc(r.role || "Player")}</span>
-        <span class="squad-price">${fmtPoints(r.price)}</span>
-      </div>`;
-  }).join("");
+    refreshMountedThumbnailsFromDB();
+    squadEl.dataset.squadRendered = "true";
+    return;
+  }
+
+  const newRowIds = new Set();
+  if (prevRowIds) {
+    squadSource.rows.forEach(r => {
+      if (r.id != null && !prevRowIds.has(String(r.id))) newRowIds.add(String(r.id));
+    });
+  }
+  squadEl.innerHTML = buildTeamSquadInnerHtml(team, squadSource, newRowIds);
+  squadEl.dataset.squadRendered = "true";
 }
 
 function teamItem(team) {
@@ -3116,6 +3694,7 @@ function teamItem(team) {
   const el = document.createElement("div");
   el.className = `item has-squad${isExpanded ? " expanded" : ""}`;
   el.setAttribute("data-team-id", teamId);
+  el.dataset.teamMetaSig = teamMetaSignature(t);
   el.dataset.teamSig = teamCardSignature(t, squadSource);
   el.setAttribute("role", "button");
   el.setAttribute("tabindex", "0");
@@ -3134,10 +3713,14 @@ function teamItem(team) {
   const auctionDetails = [];
   if (t.budget) auctionDetails.push(`Budget ${fmtPoints(t.budget)}`);
   if (t.purse) auctionDetails.push(`Purse ${fmtPoints(t.purse)}`);
+  if (t.purse || t.budget || squadSource.fromLive) {
+    auctionDetails.push(`<span data-team-points>Purse left ${fmtPoints(squadSource.remaining)}</span>`);
+  }
   if (t.status) auctionDetails.push(esc(t.status));
   if (auctionDetails.length) detailGroups.push(auctionDetails);
 
-  if (!squadSource.pending && squadSource.count > 0) detailGroups.push([`Squad: ${squadSource.count}`]);
+  const showSquadCount = !squadSource.pending && squadSource.count > 0;
+  const squadCountHtml = `<div class="team-details-group${showSquadCount ? "" : " hidden"}" data-team-squad-group><span class="team-detail team-detail-squad" data-team-squad-count>Squad: ${squadSource.count}</span></div>`;
   const initials = teamName.trim().split(/\s+/).slice(0, 2).map(part => part[0] || "").join("").toUpperCase();
   const teamLogo = t.logo
     ? `<img class="team-logo team-logo-clickable" src="${esc(t.logo)}" alt="${esc(teamName)} logo" aria-label="Enlarge ${esc(teamName)} logo" role="button" tabindex="0" data-logo-caption="${esc(teamName)}" />`
@@ -3153,10 +3736,10 @@ function teamItem(team) {
         <div class="team-header-content">
           <div class="item-title team-header-title">
             <span class="team-name-toggle">${esc(teamName)}</span>
-            ${t.slot ? `<span class="team-slot-chip">Slot ${esc(t.slot)}</span>` : ""}
+            ${normalizeSlot(t.slot) ? `<span class="team-slot-chip">Slot ${esc(normalizeSlot(t.slot))}</span>` : ""}
             <span class="squad-hint" aria-hidden="true">${isExpanded ? "▲" : "▼"} squad</span>
           </div>
-          <div class="team-details">${detailGroups.map(group => `<div class="team-details-group">${group.map(detail => `<span class="team-detail">${detail}</span>`).join("")}</div>`).join("")}</div>
+          <div class="team-details">${detailGroups.map(group => `<div class="team-details-group">${group.map(detail => `<span class="team-detail">${detail}</span>`).join("")}</div>`).join("")}${squadCountHtml}</div>
         </div>
       </div>
     </div>
@@ -3430,13 +4013,7 @@ function renderSquadPanel(data) {
     if (aoSquadCount) aoSquadCount.textContent = "";
     return;
   }
-  const rows = getTeamSquad(team.name, data)
-    .slice()
-    .sort((a, b) => {
-      const rank = player => playerIsCaptainOf(player, team.id) ? 0
-        : playerIsIconOf(player, team.id) ? 1 : 2;
-      return rank(a) - rank(b);
-    })
+  const rows = sortTeamSquad(getTeamSquad(team.name, data), team.id, data)
     .map(player => {
       const typeLabel = playerIsCaptainOf(player, team.id) ? "Captain"
         : playerIsIconOf(player, team.id) ? "Icon" : "Player";
@@ -3485,13 +4062,7 @@ function renderViewerSquadFromData(data, teamId, prevRowIdsMap = null, teamSwitc
     if (squadCount) squadCount.textContent = "";
     return;
   }
-  const rows = getTeamSquad(team.name, data)
-    .slice()
-    .sort((a, b) => {
-      const rank = player => playerIsCaptainOf(player, team.id) ? 0
-        : playerIsIconOf(player, team.id) ? 1 : 2;
-      return rank(a) - rank(b);
-    })
+  const rows = sortTeamSquad(getTeamSquad(team.name, data), team.id, data)
     .map(player => {
       const typeLabel = playerIsCaptainOf(player, team.id) ? "Captain"
         : playerIsIconOf(player, team.id) ? "Icon" : "Player";
@@ -4893,9 +5464,11 @@ const TEAM_LIMIT = 5;       // league matches per team
 const pairKey = (a, b) => [a, b].sort().join("|");
 function teamsBySlot() {
   const teams = new Map();
-  (db.teams || []).forEach(team => {
-    if (["A", "B", "C", "D"].includes(team.slot) && !teams.has(team.slot)) {
-      teams.set(team.slot, team);
+  (Array.isArray(db.teams) ? db.teams : []).forEach(team => {
+    if (!team || typeof team !== "object") return;
+    const slot = normalizeSlot(team.slot);
+    if (slot && !teams.has(slot)) {
+      teams.set(slot, team);
     }
   });
   return teams;
@@ -4926,14 +5499,14 @@ function fixtureStatuses() {
     const sameTeams = m => teamA && teamB && pairKey(m.team1, m.team2) === pairKey(teamA.name, teamB.name);
     const hasFixtureNo = m => m.fixtureNo !== undefined && m.fixtureNo !== null && m.fixtureNo !== "";
     let match = league.find(m => !assignedMatchIds.has(m.id) &&
-      Number(m.fixtureNo) === n && m.slotA === slotA && m.slotB === slotB);
+      Number(m.fixtureNo) === n && normalizeSlot(m.slotA) === slotA && normalizeSlot(m.slotB) === slotB);
     if (!match) {
       match = league.find(m => !assignedMatchIds.has(m.id) &&
-        Number(m.fixtureNo) === n && !m.slotA && !m.slotB);
+        Number(m.fixtureNo) === n && !normalizeSlot(m.slotA) && !normalizeSlot(m.slotB));
     }
     if (!match && teamA && teamB) {
       const candidates = league.filter(m => !assignedMatchIds.has(m.id) &&
-        !m.slotA && !m.slotB && !hasFixtureNo(m) && sameTeams(m));
+        !normalizeSlot(m.slotA) && !normalizeSlot(m.slotB) && !hasFixtureNo(m) && sameTeams(m));
       match = candidates[0] || null;
     }
     if (match) assignedMatchIds.add(match.id);
@@ -5446,6 +6019,49 @@ function tournamentPlayerRows() {
   document.getElementById("my-matches-section")?.classList.toggle("hidden", session.role !== "owner");
 
   const STAGE_LABEL = { league: "League", qualifier: "Qualifier", semifinal: "Semi-final", final: "Final" };
+  let matchesPageHydrated = false;
+  let lastMatchesRenderSig = "";
+  let matchesPollTimer = null;
+  let matchesRefreshInFlight = null;
+
+  function matchesSyncSignature() {
+    const teamSlots = (Array.isArray(db.teams) ? db.teams : []).map(t => [
+      String(t?.id ?? ""),
+      String(t?.name || ""),
+      normalizeSlot(t?.slot),
+      String(t?.email || "").trim().toLowerCase(),
+    ]);
+    return JSON.stringify({
+      teamSlots,
+      matches: Array.isArray(db.matches) ? db.matches : [],
+    });
+  }
+
+  function showMatchesLoadingState() {
+    if (fixturesEl) {
+      document.getElementById("fixtures-card")?.classList.remove("hidden");
+      if (fixturesCounterEl) fixturesCounterEl.textContent = "";
+      fixturesEl.innerHTML = `<div class="empty-state">Loading latest fixtures…</div>`;
+    }
+    if (listEl) listEl.innerHTML = `<div class="empty-state">Loading matches…</div>`;
+    if (myListEl && session.role === "owner") {
+      myListEl.innerHTML = `<div class="empty-state">Loading your matches…</div>`;
+    }
+    document.getElementById("playoffs-section")?.classList.add("hidden");
+  }
+
+  function plannedMatchCard(f) {
+    const el = document.createElement("div");
+    el.className = "item match-item";
+    el.innerHTML = `
+      <div class="item-main">
+        <div class="item-title">Match ${f.n}: ${esc(f.t1)} <span class="vs">vs</span> ${esc(f.t2)}
+          <span class="badge stage-badge stage-league">League</span>
+          <span class="fixture-status fx-planned">Planned</span></div>
+        <div class="item-sub">Slot ${esc(f.slotA)} vs Slot ${esc(f.slotB)}</div>
+      </div>`;
+    return el;
+  }
 
   function matchCard(m, opts = {}) {
     const el = document.createElement("div");
@@ -5478,13 +6094,36 @@ function tournamentPlayerRows() {
     return el;
   }
 
-  // Ensure the Team 1 / Team 2 selects have options (db.teams may arrive after load).
+  // Ensure the Team 1 / Team 2 and tournament selects stay in sync (db may arrive after load).
   function fillMatchFormTeams() {
     if (!form) return;
-    const teamOpts = db.teams.map(t => `<option value="${esc(t.name)}">${esc(t.name)}</option>`).join("");
+    const teams = Array.isArray(db.teams) ? db.teams : [];
+    const teamOpts = teams.map(t => `<option value="${esc(t.name)}">${esc(t.name)}</option>`).join("");
+    const nextHtml = `<option value="">— Select —</option>` + teamOpts;
     form.querySelectorAll('select[name="team1"], select[name="team2"]').forEach(s => {
-      if (s.options.length <= 1) s.innerHTML = `<option value="">— Select —</option>` + teamOpts;
+      if (s.dataset.optionsHtml === nextHtml) return;
+      const prev = s.value;
+      s.innerHTML = nextHtml;
+      s.dataset.optionsHtml = nextHtml;
+      if (prev && teams.some(t => t.name === prev)) s.value = prev;
     });
+    const tournSel = form.querySelector('select[name="tournament"]');
+    if (tournSel) {
+      const names = new Set();
+      if (db.tournament?.name) names.add(db.tournament.name);
+      (Array.isArray(db.tournaments) ? db.tournaments : []).forEach(tr => tr?.name && names.add(tr.name));
+      (db.matches || []).forEach(m => m?.tournament && names.add(m.tournament));
+      (db.teams || []).forEach(t => t?.tournament && names.add(t.tournament));
+      const cur = tournSel.value;
+      const nextTournHtml = `<option value="">— None —</option>` +
+        [...names].map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
+      if (tournSel.dataset.optionsHtml !== nextTournHtml) {
+        tournSel.innerHTML = nextTournHtml;
+        tournSel.dataset.optionsHtml = nextTournHtml;
+        if (cur && names.has(cur)) tournSel.value = cur;
+        else if (!cur && db.tournament?.name) tournSel.value = db.tournament.name;
+      }
+    }
   }
 
   // Fixtures checklist — the plan the admin follows, with an "Add" button per row.
@@ -5528,14 +6167,17 @@ function tournamentPlayerRows() {
     }
   }
 
-  function render() {
+  function render(force = false) {
+    if (!matchesPageHydrated && !force) return;
+    const nextSig = matchesSyncSignature();
+    if (!force && nextSig === lastMatchesRenderSig) return;
+    lastMatchesRenderSig = nextSig;
+
     syncPlayoffs();  // admin: create/fill playoffs the moment the league completes
     fillMatchFormTeams(); // re-fill the form team selects if db.teams arrived after load
     const all = [...(db.matches || [])].sort((a, b) => (b.date || "").localeCompare(a.date || ""));
     // Re-resolve owner team on every render — db.teams may arrive via Supabase after page load
-    const ownerTeam = session.role === "owner"
-      ? db.teams.find(t => (t.email || "").trim().toLowerCase() === (session.email || "").trim().toLowerCase())
-      : null;
+    const ownerTeam = getOwnerTeam();
     if (listEl) {
       listEl.innerHTML = "";
       const league = orderedLeagueMatches();   // league section, in fixture order (Matches 1..10)
@@ -5568,10 +6210,45 @@ function tournamentPlayerRows() {
     renderFixtures();
     if (myListEl) {
       myListEl.innerHTML = "";
-      const mine = all.filter(m => ownerTeam && (m.team1 === ownerTeam.name || m.team2 === ownerTeam.name));
-      if (!mine.length) myListEl.innerHTML = `<div class="empty-state">No matches for your team yet.</div>`;
-      mine.forEach(m => myListEl.appendChild(matchCard(m)));
+      if (!ownerTeam) {
+        myListEl.innerHTML = `<div class="empty-state">No matches for your team yet.</div>`;
+      } else {
+        const ownerTeamId = String(ownerTeam.id ?? "");
+        const ownerTeamName = String(ownerTeam.name || "");
+        const isOwnerTeam = team => !!team && (
+          (ownerTeamId && String(team.id ?? "") === ownerTeamId) ||
+          (ownerTeamName && String(team.name || "") === ownerTeamName)
+        );
+        const isOwnerMatch = m => !!m && ownerTeamName && (m.team1 === ownerTeamName || m.team2 === ownerTeamName);
+
+        const fx = fixtureStatuses();
+        const shownMatchIds = new Set();
+        const myItems = [];
+
+        fx.forEach(f => {
+          if (!isOwnerTeam(f.teamA) && !isOwnerTeam(f.teamB) && !isOwnerMatch(f.match)) return;
+          if (f.match) {
+            shownMatchIds.add(String(f.match.id));
+            myItems.push(matchCard(f.match));
+          } else {
+            myItems.push(plannedMatchCard(f));
+          }
+        });
+
+        all.forEach(m => {
+          if (!m || shownMatchIds.has(String(m.id)) || !isOwnerMatch(m)) return;
+          shownMatchIds.add(String(m.id));
+          myItems.push(matchCard(m));
+        });
+
+        if (!myItems.length) {
+          myListEl.innerHTML = `<div class="empty-state">No matches for your team yet.</div>`;
+        } else {
+          myItems.forEach(node => myListEl.appendChild(node));
+        }
+      }
     }
+    lastMatchesRenderSig = matchesSyncSignature();
   }
 
   // Team dropdowns in the add form
@@ -5654,7 +6331,7 @@ function tournamentPlayerRows() {
     form.classList.add("hidden");
     listEl?.classList.remove("hidden");
     myListEl?.classList.remove("hidden");
-    render();
+    render(true);
     showToast("Match created");
   });
 
@@ -5669,7 +6346,7 @@ function tournamentPlayerRows() {
       db.matches = (db.matches || []).filter(x => x.id !== delId);
       db.deletedMatches = mergeTombstones(db.deletedMatches, [delId]);
       saveDB(db);                       // localStorage + Supabase upsert (tombstone included)
-      render();
+      render(true);
       window.__renderStandings?.();     // standings/batting/bowling revert immediately
       window.__renderMatch?.();
       showToast("Match deleted — stats reverted");
@@ -5723,8 +6400,80 @@ function tournamentPlayerRows() {
     location.href = scorecardUrl(card.dataset.matchId);
   });
 
-  window.__renderMatches = render;
-  render();
+  async function refreshMatchesFromRemote({ forceRender = false } = {}) {
+    if (matchesRefreshInFlight) return matchesRefreshInFlight;
+    matchesRefreshInFlight = (async () => {
+      try {
+        if (session?.role === "admin" && (upsertTimer || upsertBusy || hasPendingLocalWrite("admin"))) {
+          return false;
+        }
+        const result = await fetchLatestAppStateFromSupabase(8000);
+        if (result.ok && result.data) {
+          applyAuthoritativeRemoteData(result.data, { render: false });
+          return true;
+        }
+        return false;
+      } catch (error) {
+        console.warn("Could not refresh fixtures from app_state.", error);
+        return false;
+      } finally {
+        matchesRefreshInFlight = null;
+        if (matchesPageHydrated) {
+          render(forceRender);
+        }
+      }
+    })();
+    return matchesRefreshInFlight;
+  }
+
+  function stopMatchesPolling() {
+    if (matchesPollTimer) {
+      clearInterval(matchesPollTimer);
+      matchesPollTimer = null;
+    }
+  }
+
+  function startMatchesPolling() {
+    stopMatchesPolling();
+    if (document.hidden || document.visibilityState === "hidden") return;
+    matchesPollTimer = setInterval(() => {
+      if (document.hidden || document.visibilityState === "hidden") {
+        stopMatchesPolling();
+        return;
+      }
+      refreshMatchesFromRemote();
+    }, 10000);
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden || document.visibilityState === "hidden") {
+      stopMatchesPolling();
+    } else if (matchesPageHydrated) {
+      refreshMatchesFromRemote();
+      startMatchesPolling();
+    }
+  });
+
+  window.__renderMatches = (force = false) => render(force);
+  window.__onAppStateRealtime = () => {
+    if (matchesPageHydrated) refreshMatchesFromRemote();
+  };
+  showMatchesLoadingState();
+  const initialHydrationFallbackTimer = setTimeout(() => {
+    if (matchesPageHydrated) return;
+    matchesPageHydrated = true;
+    render(true);
+    startMatchesPolling();
+  }, 7000);
+  window.__onMatchesAppStateLoaded = async remoteOk => {
+    clearTimeout(initialHydrationFallbackTimer);
+    if (!remoteOk) {
+      await refreshMatchesFromRemote({ forceRender: false });
+    }
+    matchesPageHydrated = true;
+    render(true);
+    startMatchesPolling();
+  };
 })();
 
 /* ---------- match.html — scorecard + admin ball entry ---------- */
@@ -6668,7 +7417,6 @@ function tournamentPlayerRows() {
 })();
 
 /* ---------- Live sync: viewers/owners see updates without refresh ---------- */
-let lastRemoteJSON = "";
 function applyRemoteData(data, source = "remote") {
   if (!data || typeof data !== "object") return;
   if (data._client && data._client === CLIENT_ID && source !== "storage") {
@@ -6678,46 +7426,70 @@ function applyRemoteData(data, source = "remote") {
     }
     return;
   }
-  // Ignore the realtime echo of THIS device's own writes — local is the source
-  // of truth while scoring; applying our own (older) snapshot would revert the
-  // ball just recorded.
-  // Stale guard: a remote snapshot older than our last local save must not
-  // overwrite newer local balls (last-write-wins by updatedAt).
-  if ((data._ts || 0) && (db._ts || 0) > (data._ts || 0)) return;
+  const incomingVer = Number(data.meta?.version) || 0;
+  const incomingTs = Number(data._ts) || 0;
+  if (source === "storage") {
+    if (incomingTs && (db._ts || 0) > incomingTs) return;
+  } else {
+    // Protect active local admin writes in flight on the scoring/editing device.
+    const adminWriteInFlight = session?.role === "admin" &&
+      (upsertTimer || upsertBusy || hasPendingLocalWrite("admin"));
+    if (adminWriteInFlight && incomingVer <= (Number(db.meta?.version) || 0) &&
+        incomingTs && (db._ts || 0) > incomingTs) {
+      return;
+    }
+    // Reject out-of-order older remote snapshots without comparing viewer clock against admin clock.
+    if (knownRemoteVersion !== null && incomingVer > 0 && incomingVer < knownRemoteVersion) return;
+    if (knownRemoteVersion !== null && incomingVer === knownRemoteVersion &&
+        incomingTs > 0 && incomingTs < knownRemoteTs) {
+      return;
+    }
+  }
   const j = JSON.stringify(data);
   if (j === lastRemoteJSON) return;          // skip identical payloads (no flicker)
-  lastRemoteJSON = j;
-  if (data._ts) db._ts = Math.max(db._ts || 0, data._ts);
-  const tomb = new Set(mergeTombstones(db.deletedMatches, data.deletedMatches));
-  Object.keys(data).forEach(k => {
-    if (k === "_ts" || k === "_client") return; // write metadata — handled above
-    if (k === "matches") db.matches = mergeMatches(db.matches, data.matches, tomb);
-    else if (k === "deletedMatches") db.deletedMatches = [...tomb];
-    else if (k in db) db[k] = data[k];
-  });
-  normalizeTournaments();
-  normalizePlayerTeams();
-  renderList("teams", teamItem);
-  renderList("players", playerItem);
-  const playersForm = document.getElementById("players-form");
-  if (!playersForm || playersForm.classList.contains("hidden")) refreshPlayerRoleSelects(null);
-  observeMatchCelebrations(db.matches);
-  updateRequiredRunsTracker();
-  window.__renderMatch?.();
-  window.__renderMatches?.();
-  window.__renderStandings?.();
-  window.__renderTournamentCards?.();
-  window.__renderRegistrationSettings?.();
-  window.__renderLiveAuctionSquad?.();
+  applyAuthoritativeRemoteData(data, { render: true });
 }
-function startLiveSync() {
-  if (sbClient) {
-    sbClient
+
+function scheduleLiveSyncReconnect() {
+  if (liveSyncRetryTimer) return;
+  liveSyncRetryTimer = setTimeout(() => {
+    liveSyncRetryTimer = null;
+    liveSyncChannel = null;
+    subscribeAppStateLiveSync();
+  }, 2000);
+}
+
+async function subscribeAppStateLiveSync() {
+  if (liveSyncChannel) return;
+  try {
+    const client = sbClient || await getSupabaseClient();
+    if (!client) return;
+    liveSyncChannel = client
       .channel("app_state_global")
       .on("postgres_changes",
         { event: "*", schema: "public", table: "app_state" },
-        payload => applyRemoteData(payload.new?.data))
-      .subscribe();
+        payload => {
+          if (payload?.new?.data) applyRemoteData(payload.new.data, "remote");
+          window.__onAppStateRealtime?.(payload);
+        })
+      .subscribe(status => {
+        if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+          liveSyncChannel = null;
+          scheduleLiveSyncReconnect();
+        }
+      });
+  } catch (error) {
+    liveSyncChannel = null;
+    console.warn("Could not subscribe to app_state realtime updates.", error);
+    scheduleLiveSyncReconnect();
+  }
+}
+
+function startLiveSync() {
+  if (liveSyncStarted) return;
+  liveSyncStarted = true;
+  if (sbClient || (SUPABASE_CONFIG.url && !SUPABASE_CONFIG.url.startsWith("PASTE"))) {
+    subscribeAppStateLiveSync();
   } else {
     // localStorage fallback — same-browser tabs / no Supabase
     setInterval(() => {
@@ -7379,6 +8151,125 @@ function bindStaticUI() {
   bindListSection("notes", ["text"], noteItem, myNotes);
 }
 
+function getOwnerTeam() {
+  if (session.role !== "owner") return null;
+  const email = (session.email || "").trim().toLowerCase();
+  if (!email) return null;
+  return (Array.isArray(db.teams) ? db.teams : []).find(t =>
+    t && (t.email || "").trim().toLowerCase() === email) || null;
+}
+
+function myTeamPlayerElement(ownerTeam, row, index, isNew = false) {
+  const dbPlayer = findPlayerById(row.id);
+  const playerObj = dbPlayer || {
+    id: row.id,
+    name: row.name || "",
+    role: row.role || "Player",
+    basePrice: 0,
+    soldTo: ownerTeam.name || "",
+    soldPrice: row.price || 0,
+    captainFor: row.isCaptain ? ownerTeam.name : "",
+    captainTeamIds: row.isCaptain ? [String(ownerTeam.id)] : [],
+    iconFor: row.isIcon ? ownerTeam.name : "",
+    iconTeamId: row.isIcon ? String(ownerTeam.id) : "",
+    photo: row.photo,
+  };
+  const el = playerItem(playerObj);
+  el.setAttribute("data-player-id", String(row.id ?? ""));
+  if (isNew) el.classList.add("row-new");
+  el.querySelector(".item-actions")?.remove();
+  el.insertAdjacentHTML("afterbegin", `<span class="player-num">${index + 1}</span>`);
+  return el;
+}
+
+function renderMyTeamSection(ownerTeam, liveStatusOverride = null, prevRowIds = null) {
+  const myTeamHeader = document.getElementById("my-team-header");
+  const myTeamPlayersEl = document.getElementById("my-team-players");
+  const myTeamCount = document.getElementById("my-team-count");
+  if (!myTeamHeader) return;
+  if (!ownerTeam) {
+    myTeamHeader.innerHTML = `<p class="item-sub" style="padding:14px 4px">No team is linked to your login email yet. Ask the admin to set your Email Id on your team.</p>`;
+    if (myTeamCount) myTeamCount.textContent = "";
+    if (myTeamPlayersEl) myTeamPlayersEl.innerHTML = "";
+    return;
+  }
+
+  const captain = teamCaptainPlayer(ownerTeam);
+  const iconPlayer = teamIconPlayer(ownerTeam);
+  const captainName = captain ? captain.name : "Not Assigned";
+  const squadSource = getTeamSquadSource(ownerTeam, liveStatusOverride);
+  const squad = squadSource.rows;
+  const purseLeft = squadSource.remaining;
+  const countVal = squadSource.count;
+
+  const existingPurseEl = myTeamHeader.querySelector("[data-my-team-purse]");
+  const existingSquadEl = myTeamHeader.querySelector("[data-my-team-squad]");
+  if (myTeamHeader.dataset.teamId === String(ownerTeam.id ?? "") && existingPurseEl && existingSquadEl) {
+    existingPurseEl.textContent = `Purse left: ${fmtPoints(purseLeft)}`;
+    existingSquadEl.textContent = `Squad: ${countVal}`;
+  } else {
+    myTeamHeader.dataset.teamId = String(ownerTeam.id ?? "");
+    const detailGroups = [[
+      `Owner / Captain: ${esc(captainName)}`,
+      `Icon: ${esc(iconPlayer ? iconPlayer.name : "Not Assigned")}`,
+    ]];
+    const tournamentDetails = [];
+    if (ownerTeam.tournament) tournamentDetails.push(`🏆 ${esc(ownerTeam.tournament)}`);
+    if (ownerTeam.auction) tournamentDetails.push(`🔨 ${esc(ownerTeam.auction)}`);
+    if (tournamentDetails.length) detailGroups.push(tournamentDetails);
+    detailGroups.push([`<span data-my-team-purse>Purse left: ${fmtPoints(purseLeft)}</span>`]);
+    detailGroups.push([`<span data-my-team-squad>Squad: ${countVal}</span>`]);
+    const logoSm = ownerTeam.logo
+      ? `<img class="team-logo-sm team-logo-clickable" src="${esc(ownerTeam.logo)}" alt="${esc(ownerTeam.name)} logo" aria-label="Enlarge ${esc(ownerTeam.name)} logo" role="button" tabindex="0" data-logo-caption="${esc(ownerTeam.name)}" />`
+      : "";
+    myTeamHeader.innerHTML = `
+      <div class="item">
+        <div class="item-main">
+          <div class="team-header-row">
+            ${logoSm}
+            <div class="team-header-content">
+              <div class="item-title team-header-title">${esc(ownerTeam.name)}</div>
+              <div class="team-details">${detailGroups.map(group => `<div class="team-details-group">${group.map(detail => `<span class="team-detail">${detail}</span>`).join("")}</div>`).join("")}</div>
+            </div>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  if (myTeamCount) {
+    myTeamCount.textContent = `${fmtPoints(purseLeft)} left · ${countVal} player${countVal === 1 ? "" : "s"}`;
+  }
+  if (!myTeamPlayersEl) return;
+  if (!squad.length) {
+    myTeamPlayersEl.innerHTML = `<p class="item-sub" style="padding:14px 4px">No players bought yet — they will appear here after the auction.</p>`;
+    return;
+  }
+
+  const existingNodes = Array.from(myTeamPlayersEl.querySelectorAll(".item[data-player-id]"));
+  const canAppend = existingNodes.length > 0 &&
+    existingNodes.length <= squad.length &&
+    existingNodes.every((el, idx) => el.getAttribute("data-player-id") === String(squad[idx].id ?? ""));
+  if (canAppend && squad.length > existingNodes.length) {
+    const frag = document.createDocumentFragment();
+    for (let i = existingNodes.length; i < squad.length; i++) {
+      frag.appendChild(myTeamPlayerElement(ownerTeam, squad[i], i, true));
+    }
+    myTeamPlayersEl.appendChild(frag);
+    return;
+  }
+  if (canAppend && squad.length === existingNodes.length) {
+    refreshMountedThumbnailsFromDB();
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  squad.forEach((row, i) => {
+    const isNew = !!(prevRowIds && row.id != null && !prevRowIds.has(String(row.id)));
+    frag.appendChild(myTeamPlayerElement(ownerTeam, row, i, isNew));
+  });
+  myTeamPlayersEl.replaceChildren(frag);
+}
+
 // Paint every data-driven part of the page from the current in-memory db.
 // Safe to call repeatedly: once instantly from localStorage, then again after
 // the shared (remote) snapshot has been merged in.
@@ -7406,139 +8297,203 @@ function paintUI() {
   window.__renderStandings?.();
   updateRequiredRunsTracker();
 
-// If an owner is logged in, their My Tournament / My Auction pages
-// auto-populate from the team whose Email Id matches their login email.
-const ownerTeam = session.role === "owner"
-  ? db.teams.find(t =>
-      (t.email || "").trim().toLowerCase() === (session.email || "").toLowerCase())
-  : null;
+  const ownerTeam = getOwnerTeam();
 
-const myTournView = ownerTeam
-  ? { team: ownerTeam.name, captain: teamCaptainPlayer(ownerTeam)?.name || "Not Assigned", budget: ownerTeam.budget || 0,
-      tournament: ownerTeam.tournament, auction: ownerTeam.auction }
-  : db.myTournament;
-const myAuctView = ownerTeam
-  ? { team: ownerTeam.name, purse: ownerTeam.purse || 0,
-      status: ownerTeam.status || "Registered",
-      tournament: ownerTeam.tournament, auction: ownerTeam.auction }
-  : db.myAuction;
+  const myTournView = ownerTeam
+    ? { team: ownerTeam.name, captain: teamCaptainPlayer(ownerTeam)?.name || "Not Assigned", budget: ownerTeam.budget || 0,
+        tournament: ownerTeam.tournament, auction: ownerTeam.auction }
+    : db.myTournament;
+  const myAuctView = ownerTeam
+    ? { team: ownerTeam.name, purse: ownerTeam.purse || 0,
+        status: ownerTeam.status || "Registered",
+        tournament: ownerTeam.tournament, auction: ownerTeam.auction }
+    : db.myAuction;
 
-// My Team page — owner's squad in purchase order, with icon + owner name
-const myTeamHeader = document.getElementById("my-team-header");
-const myTeamPlayersEl = document.getElementById("my-team-players");
-const myTeamCount = document.getElementById("my-team-count");
-if (myTeamHeader) {
-  if (ownerTeam) {
-    const idx = db.teams.indexOf(ownerTeam);
-    const letter = idx >= 0 ? String.fromCharCode(65 + idx) : "?";
-    const captain = teamCaptainPlayer(ownerTeam);
-    const iconPlayer = teamIconPlayer(ownerTeam);
-    const captainName = captain ? captain.name : "Not Assigned";
-    const roleRank = p => playerIsCaptainOf(p, ownerTeam.id) ? 0
-      : playerIsIconOf(p, ownerTeam.id) ? 1 : 2;
-    const squad = getTeamSquad(ownerTeam.name)
-      .sort((a, b) => roleRank(a) - roleRank(b));
-    const purseLeft = Math.max(0, (ownerTeam.purse || ownerTeam.budget || 0) - teamSoldSum(db, ownerTeam));
-    const detailGroups = [[
-      `Owner / Captain: ${esc(captainName)}`,
-      `Icon: ${esc(iconPlayer ? iconPlayer.name : "Not Assigned")}`,
-    ]];
-    const tournamentDetails = [];
-    if (ownerTeam.tournament) tournamentDetails.push(`🏆 ${esc(ownerTeam.tournament)}`);
-    if (ownerTeam.auction) tournamentDetails.push(`🔨 ${esc(ownerTeam.auction)}`);
-    if (tournamentDetails.length) detailGroups.push(tournamentDetails);
-    detailGroups.push([`Purse left: ${fmtPoints(purseLeft)}`]);
-    detailGroups.push([`Squad: ${squad.length}`]);
-    const logoSm = ownerTeam.logo ? `<img class="team-logo-sm team-logo-clickable" src="${esc(ownerTeam.logo)}" alt="${esc(ownerTeam.name)} logo" aria-label="Enlarge ${esc(ownerTeam.name)} logo" role="button" tabindex="0" data-logo-caption="${esc(ownerTeam.name)}" />` : "";
-    myTeamHeader.innerHTML = `
-      <div class="item">
-        <div class="item-main">
-          <div class="team-header-row">
-            ${logoSm}
-            <div class="team-header-content">
-              <div class="item-title team-header-title">${esc(ownerTeam.name)}</div>
-              <div class="team-details">${detailGroups.map(group => `<div class="team-details-group">${group.map(detail => `<span class="team-detail">${detail}</span>`).join("")}</div>`).join("")}</div>
-            </div>
-          </div>
-        </div>
-      </div>`;
-    myTeamCount.textContent = `${fmtPoints(purseLeft)} left · ${squad.length} player${squad.length === 1 ? "" : "s"}`;
-    myTeamPlayersEl.innerHTML = squad.length
-      ? squad.map((p, i) => {
-          const el = playerItem(p);
-          el.querySelector(".item-actions")?.remove();
-          el.insertAdjacentHTML("afterbegin", `<span class="player-num">${i + 1}</span>`);
-          return el.outerHTML;
-        }).join("")
-      : `<p class="item-sub" style="padding:14px 4px">No players bought yet — they will appear here after the auction.</p>`;
-  } else {
-    myTeamHeader.innerHTML = `<p class="item-sub" style="padding:14px 4px">No team is linked to your login email yet. Ask the admin to set your Email Id on your team.</p>`;
-    myTeamCount.textContent = "";
-    myTeamPlayersEl.innerHTML = "";
+  renderMyTeamSection(ownerTeam);
+
+  renderDetails("auction", "auction", db.auction);
+  const liveNameEl = document.getElementById("live-auction-name");
+  if (liveNameEl) liveNameEl.textContent = db.auction.name || "Live Auction";
+  renderDetails("my-tournament", "myTournament", myTournView);
+  renderDetails("my-auction", "myAuction", myAuctView);
+  const myAuctRemaining = document.getElementById("my-auction-remaining");
+  if (myAuctRemaining) {
+    myAuctRemaining.textContent = ownerTeam
+      ? fmtPoints(getTeamSquadSource(ownerTeam).remaining)
+      : "—";
   }
-}
+  renderList("teams", teamItem);
+  renderList("players", playerItem);
+  renderMyTeamSection(getOwnerTeam());
+  refreshMountedThumbnailsFromDB();
+  renderList("links", linkItem);
+  renderList("notes", noteItem, myNotes);
 
-renderDetails("auction", "auction", db.auction);
-const liveNameEl = document.getElementById("live-auction-name");
-if (liveNameEl) liveNameEl.textContent = db.auction.name || "Live Auction";
-renderDetails("my-tournament", "myTournament", myTournView);
-renderDetails("my-auction", "myAuction", myAuctView);
-const myAuctRemaining = document.getElementById("my-auction-remaining");
-if (myAuctRemaining) {
-  myAuctRemaining.textContent = ownerTeam
-    ? fmtPoints(Math.max(0, (ownerTeam.purse || ownerTeam.budget || 0) - teamSoldSum(db, ownerTeam)))
-    : "—";
-}
-renderList("teams", teamItem);
-renderList("players", playerItem);
-renderList("links", linkItem);
-renderList("notes", noteItem, myNotes);
+  applyPermissions();
+  refreshAuctionLiveUI();
 
-applyPermissions();
-refreshAuctionLiveUI();
-
-document.getElementById("year")?.replaceChildren(new Date().getFullYear());
+  document.getElementById("year")?.replaceChildren(new Date().getFullYear());
 }
 
 function initTeamsLiveSquadSync() {
   const teamsListEl = document.getElementById("teams-list");
-  if (!teamsListEl || teamsListEl.dataset.liveSquadSyncBound === "true") return;
-  teamsListEl.dataset.liveSquadSyncBound = "true";
-  let wasLive = isAuctionLive();
-  let lastLiveSquadRev = null;
+  const myTeamHeaderEl = document.getElementById("my-team-header");
+  const isTeamsOrMyTeam = (teamsListEl && !document.getElementById("ao-exit")) || myTeamHeaderEl;
+  if (!isTeamsOrMyTeam) return;
+  const hostEl = teamsListEl || myTeamHeaderEl;
+  if (hostEl.dataset.liveSquadSyncBound === "true") return;
+  hostEl.dataset.liveSquadSyncBound = "true";
 
-  liveAuctionStatusListeners.add(status => {
+  const syncChip = document.getElementById("teams-live-sync-status");
+  const toastEl = document.getElementById("teams-live-toast");
+  const openedAt = Date.now();
+  let firstStatus = true;
+  let wasLive = isAuctionLive();
+  let lastAppliedLiveRev = -1;
+  let lastAppliedLiveTs = 0;
+  const shownSaleKeys = new Set();
+  const prevCounts = new Map();
+  const prevRowIdsByTeam = new Map();
+  let prevMyRowIds = null;
+  const toastQueue = [];
+  let toastActive = false;
+
+  const displayNextToast = () => {
+    if (!toastEl || !toastQueue.length) {
+      toastActive = false;
+      return;
+    }
+    toastActive = true;
+    const text = toastQueue.shift();
+    toastEl.textContent = text;
+    toastEl.className = "live-auction-toast sold";
+    requestAnimationFrame(() => toastEl.classList.add("is-visible"));
+    setTimeout(() => {
+      toastEl.classList.remove("is-visible");
+      setTimeout(() => {
+        toastEl.classList.add("hidden");
+        displayNextToast();
+      }, 180);
+    }, 3200);
+  };
+
+  const enqueueSaleToast = text => {
+    if (!toastEl || !text) return;
+    toastQueue.push(text);
+    if (!toastActive) displayNextToast();
+  };
+
+  const seedBaselinesFromDB = () => {
+    (Array.isArray(db.teams) ? db.teams : []).forEach(team => {
+      if (!team || team.id == null) return;
+      const tid = String(team.id);
+      const src = getTeamSquadSource(team);
+      if (!src.pending) {
+        prevCounts.set(tid, src.count);
+        prevRowIdsByTeam.set(tid, new Set(src.rows.map(r => String(r.id))));
+      }
+    });
+    const ownerTeam = getOwnerTeam();
+    if (ownerTeam) {
+      const src = getTeamSquadSource(ownerTeam);
+      if (!src.pending) prevMyRowIds = new Set(src.rows.map(r => String(r.id)));
+    }
+  };
+  seedBaselinesFromDB();
+
+  const processSaleToasts = status => {
+    const rawEvents = Array.isArray(status?.events) && status.events.length
+      ? status.events
+      : [status?.lastEvent].filter(Boolean);
+    const sorted = rawEvents.slice().sort((a, b) => (Number(a?.ts) || 0) - (Number(b?.ts) || 0));
+    for (const evt of sorted) {
+      if (!evt || typeof evt !== "object") continue;
+      const key = String(evt.id || liveAuctionEventKey(evt));
+      if (shownSaleKeys.has(key)) continue;
+      shownSaleKeys.add(key);
+      if (firstStatus && (Number(evt.ts) || 0) < openedAt - 5000) continue;
+      if (String(evt.type) === "sold") {
+        const priceVal = evt.price != null && evt.price !== "" && Number.isFinite(Number(evt.price))
+          ? fmtPoints(Number(evt.price))
+          : "0 pts";
+        enqueueSaleToast(`${evt.player || "Player"} sold to ${evt.team || "team"} · ${priceVal}`);
+      }
+    }
+  };
+
+  liveAuctionStatusListeners.add((status, metadata) => {
+    if (syncChip) {
+      const showReconnect = !!(metadata?.initialReadComplete && !metadata?.connected);
+      syncChip.classList.toggle("hidden", !showReconnect);
+    }
+    if (!status || typeof status !== "object") return;
+
+    const rev = Number.isFinite(Number(status.rev)) ? Number(status.rev) : 0;
+    const ts = Number(status.ts) || 0;
+    const isNewAuction = status.live === true && ts > lastAppliedLiveTs && status.lastEvent?.type === "reset";
+    if (lastAppliedLiveRev >= 0 && rev <= lastAppliedLiveRev && !isNewAuction) return;
+    lastAppliedLiveRev = rev;
+    lastAppliedLiveTs = Math.max(lastAppliedLiveTs, ts);
+
     const liveNow = isAuctionLive();
-    if (liveNow && status && status.squads && typeof status.squads === "object") {
+    if (liveNow) processSaleToasts(status);
+    firstStatus = false;
+
+    if (liveNow && status.squads && typeof status.squads === "object" && !Array.isArray(status.squads)) {
       wasLive = true;
-      const rev = status.rev ?? status.ts ?? null;
-      if (rev !== lastLiveSquadRev) {
-        lastLiveSquadRev = rev;
-        renderList("teams", teamItem);
+      if (teamsListEl) {
+        const existingCards = teamsListEl.querySelectorAll(".item.has-squad[data-team-id]");
+        if (!existingCards.length && Array.isArray(db.teams) && db.teams.length > 0) {
+          renderList("teams", teamItem);
+        } else {
+          (Array.isArray(db.teams) ? db.teams : []).forEach(team => {
+            if (!team || team.id == null) return;
+            const tid = String(team.id);
+            const card = Array.from(existingCards).find(el => el.dataset.teamId === tid);
+            if (!card) return;
+            const squadSource = getTeamSquadSource(team, status);
+            updateTeamCardInPlace(card, team, squadSource, {
+              prevRowIds: prevRowIdsByTeam.get(tid) || null,
+              prevCount: prevCounts.get(tid),
+            });
+            prevCounts.set(tid, squadSource.count);
+            prevRowIdsByTeam.set(tid, new Set(squadSource.rows.map(r => String(r.id))));
+          });
+        }
+      }
+      const ownerTeam = getOwnerTeam();
+      if (ownerTeam) {
+        renderMyTeamSection(ownerTeam, status, prevMyRowIds);
+        const ownerSrc = getTeamSquadSource(ownerTeam, status);
+        prevMyRowIds = new Set(ownerSrc.rows.map(r => String(r.id)));
       }
     } else if (wasLive && !liveNow) {
       wasLive = false;
-      lastLiveSquadRev = null;
+      lastAppliedLiveRev = -1;
       renderList("teams", teamItem);
+      const ownerTeam = getOwnerTeam();
+      if (ownerTeam) renderMyTeamSection(ownerTeam, null, prevMyRowIds);
       initRemoteDB().then(() => {
         normalizePlayerTeams();
-        renderList("teams", teamItem);
+        paintUI();
+        refreshMountedThumbnailsFromDB();
+        seedBaselinesFromDB();
       }).catch(() => {});
+    } else if (!liveNow) {
+      seedBaselinesFromDB();
     }
   });
-
-  setInterval(() => {
-    if (isAuctionLive()) refreshAuctionLiveStatus();
-  }, 5000);
 }
 
 async function boot() {
   const localTournamentNormalization = normalizeTournaments();
-  if (localTournamentNormalization.changed) saveDB(db);
 
-  // 1) Paint instantly from localStorage — no network round-trip needed.
+  // 1) Paint instantly from localStorage for non-fixtures UI; matches.html waits for fresh app_state.
   bindStaticUI();
   paintUI();
+  initTeamsLiveSquadSync();
+  initViewerStage();
+  startAuctionLiveStatusSync();
 
   // 2) Cap "Loading squad..." at 2 seconds even on slow networks.
   const snapshotLoadingTimer = setTimeout(() => {
@@ -7550,12 +8505,13 @@ async function boot() {
 
   // 3) Load registrations alongside the shared snapshot using the shared client.
   const registrationsPromise = initializePlayerRegistrationReview();
-  await Promise.all([initRemoteDB(), registrationsPromise]);
+  appStateInitialSyncPromise = initRemoteDB();
+  const [remoteOk] = await Promise.all([appStateInitialSyncPromise, registrationsPromise]);
   clearTimeout(snapshotLoadingTimer);
   appStateSnapshotLoading = false;
   tournamentRegistrationStateLoading = false;
   const remoteTournamentNormalization = normalizeTournaments();
-  if (remoteTournamentNormalization.changed) saveDB(db);
+  if (session?.role === "admin" && remoteTournamentNormalization.changed) saveDB(db);
   const shouldSyncPublicTournaments = session.role === "admin" &&
     (document.getElementById("tournaments-list") ||
       localTournamentNormalization.migrated || remoteTournamentNormalization.migrated);
@@ -7576,11 +8532,10 @@ async function boot() {
   window.__renderTournamentCards?.();
   initializeCelebrationSync();
   startLiveSync();
-  initTeamsLiveSquadSync();
-  startAuctionLiveStatusSync();
-  initViewerStage();
+  await window.__onMatchesAppStateLoaded?.(!!remoteOk);
   paintUI();
   refreshMountedThumbnailsFromDB();
+  window.__renderLiveAuctionSquad?.();
 
   // Admin landing mid-auction → open the live stage once on page load
   if (db.auction.live && session.role === "admin" && aoSoldBtn) openAuctionStage();

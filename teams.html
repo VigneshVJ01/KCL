@@ -10,10 +10,43 @@
   <link rel="preconnect" href="https://oaznjrsrkrxnsvqdrsxb.supabase.co" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <noscript><link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" /></noscript>
-  <link rel="stylesheet" href="styles.css?v=31" />
+  <link rel="stylesheet" href="styles.css?v=32" />
+  <style>
+    .teams-live-status {
+      display: inline-flex; align-items: center; gap: 6px;
+      margin-left: auto; margin-right: 8px;
+      padding: 4px 10px; border-radius: 999px;
+      background: #1f2937; color: #f9fafb; font-size: 12px; font-weight: 700;
+    }
+    .squad-row.row-new { animation: teams-row-flash 1.5s ease; }
+    #my-team-players .item.row-new { animation: teams-item-flash 1.5s ease; }
+    .team-detail-squad.is-pulsing {
+      display: inline-block;
+      animation: teams-count-pulse .65s ease;
+    }
+    @keyframes teams-row-flash {
+      0% { background: rgba(22, 163, 74, .45); }
+      100% { background: var(--bg); }
+    }
+    @keyframes teams-item-flash {
+      0% { background: rgba(22, 163, 74, .32); }
+      100% { background: #fff; }
+    }
+    @keyframes teams-count-pulse {
+      0% { transform: scale(1); color: var(--green); }
+      45% { transform: scale(1.18); color: var(--green); font-weight: 800; }
+      100% { transform: scale(1); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .squad-row.row-new, #my-team-players .item.row-new, .team-detail-squad.is-pulsing {
+        animation: none;
+      }
+    }
+  </style>
   <script>try{var __s=JSON.parse(localStorage.getItem("kclwind_session")||"null");if(!__s||__s.role!=="owner")document.documentElement.classList.add("no-owner-links")}catch(e){document.documentElement.classList.add("no-owner-links")}</script>
 </head>
 <body>
+  <div id="teams-live-toast" class="live-auction-toast hidden" role="status" aria-live="polite" aria-atomic="true"></div>
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="index.html" style="text-decoration:none;color:inherit">
@@ -47,6 +80,7 @@
     <section id="teams" class="card">
       <div class="section-head">
         <h2>Teams</h2>
+        <span id="teams-live-sync-status" class="teams-live-status hidden" role="status" aria-live="polite">Reconnecting...</span>
         <button class="btn btn-primary" id="add-teams">+ Add Team</button>
       </div>
       <div id="teams-list" class="item-list" aria-live="polite"></div>
@@ -123,6 +157,6 @@
   </footer>
 
   <script src="image-lightbox.js?v=1"></script>
-  <script src="app.js?v=32"></script>
+  <script src="app.js?v=33"></script>
 </body>
 </html>

@@ -280,6 +280,115 @@ async function uploadPlayerPhotoPair(playerId, dataUrl) {
   return { photoUrl: fullUrl, thumbUrl };
 }
 
+/* ============================================================
+ * STAGE PHOTO PREPARATION (admin)
+ * ------------------------------------------------------------
+ * When a player reaches the auction stage the admin makes sure the
+ * photo exists in Storage. All of this runs OFF the click path so
+ * SOLD / UNSOLD / Next stay instant. The original data-URL
+ * player.photo is kept; the Storage URLs are only added on success.
+ * ============================================================ */
+const STAGE_PHOTO_MAX = 600;
+const STAGE_PHOTO_QUALITY = 0.8;
+const PLAYER_PREVIEW_MAX_BYTES = 8192;
+const playerPhotoPreviewCache = new Map(); // playerId -> tiny inline JPEG data URL
+const stagePhotoWorkPending = new Set();
+
+function dataUrlByteSize(dataUrl) {
+  const raw = String(dataUrl || "");
+  const comma = raw.indexOf(",");
+  if (comma < 0) return 0;
+  const body = raw.slice(comma + 1);
+  return /;base64/i.test(raw.slice(0, comma))
+    ? Math.floor((body.length * 3) / 4)
+    : body.length;
+}
+
+// Tiny inline preview (96px, q0.6, kept under 8 KB) published in the live state
+// so viewers can blur it in while the real photo loads.
+async function buildPlayerPreview(dataUrl) {
+  if (!dataUrl) return "";
+  const tiers = [[96, 0.6], [80, 0.5], [64, 0.45]];
+  let last = "";
+  for (const [size, quality] of tiers) {
+    const out = await resizeDataUrl(dataUrl, size, quality);
+    if (!out) return last;
+    last = out;
+    if (dataUrlByteSize(out) <= PLAYER_PREVIEW_MAX_BYTES) return out;
+  }
+  return last;
+}
+
+function isStagePlayerId(playerId) {
+  return playerId != null && String(playerId) === String(db.auction.stagePlayerId);
+}
+
+// Upload one player's photo + thumbnail and record the URLs on the player.
+async function uploadPlayerPhotoIfNeeded(player) {
+  if (!player || player.id == null) return;
+  const key = String(player.id);
+  if (isRemotePhotoSrc(player.photoUrl) || !player.photo) return;
+  // Upload the full photo and thumbnail only after the stage broadcast is sent.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const full = await resizeDataUrl(player.photo, STAGE_PHOTO_MAX, STAGE_PHOTO_QUALITY);
+      if (!full) throw new Error("The photo could not be resized.");
+      const { photoUrl, thumbUrl } = await uploadPlayerPhotoPair(player.id, full);
+      // The original player.photo is intentionally kept.
+      player.photoUrl = photoUrl;
+      player.thumbUrl = thumbUrl || "";
+      if (isStagePlayerId(player.id)) {
+        // Patch the already-delivered stage message without making viewers wait for a new state.
+        const latest = liveAuctionLatestBroadcastPayload;
+        if (latest?.player?.id != null && String(latest.player.id) === key && latest.rev != null) {
+          const photoPatch = {
+            ...latest,
+            sentAt: Date.now(),
+            photoPatch: true,
+            player: { ...latest.player, photoUrl: photoUrl || null },
+          };
+          photoPatch.payloadBytes = broadcastPayloadBytes(photoPatch);
+          sendLiveAuctionBroadcast(photoPatch);
+        }
+        // Persist the URL in the backup row as a background operation.
+        publishLiveAuctionState();
+      }
+      scheduleBackgroundAuctionSave(`player-photo:${key}`, () => saveDB(db));
+      return;
+    } catch (error) {
+      if (attempt === 2) {
+        console.warn(`Could not upload the photo for ${player.name || key}.`, error);
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+  }
+}
+
+function queueStagePhotoUpload(player) {
+  if (!player || player.id == null) return;
+  const key = String(player.id);
+  if (stagePhotoWorkPending.has(key)) return;
+  stagePhotoWorkPending.add(key);
+  uploadPlayerPhotoIfNeeded(player)
+    .catch(error => console.warn(`Photo preparation failed for ${player.name || key}.`, error))
+    .finally(() => stagePhotoWorkPending.delete(key));
+}
+
+// Off the click path: prepare the stage player's photo and the next three in the queue.
+function scheduleStagePhotoWork(currentPlayer, upcoming) {
+  if (!session || session.role !== "admin") return;
+  const targets = [currentPlayer, ...(Array.isArray(upcoming) ? upcoming : [])]
+    .filter(player => player && player.id != null && !isRemotePhotoSrc(player.photoUrl));
+  if (!targets.length) return;
+  const run = () => targets.forEach(queueStagePhotoUpload);
+  if (typeof window.requestIdleCallback === "function") {
+    window.requestIdleCallback(run, { timeout: 1000 });
+  } else {
+    setTimeout(run, 200);
+  }
+}
+
 function isEmptyDB(d) {
   return !(d.teams || []).length && !(d.players || []).length && !(d.links || []).length &&
     !(d.notes || []).length && !(d.tournaments || []).length &&
@@ -640,6 +749,8 @@ ensureDbMeta(db);
 let liveAuctionRevision = 0;
 let liveAuctionRevisionInitialized = false;
 let liveAuctionWriteQueue = Promise.resolve();
+let liveAuctionPendingWrite = null;
+let liveAuctionWriteDraining = false;
 let liveAuctionRow = null;
 let liveAuctionRowReadable = false;
 let liveAuctionConnectionAvailable = false;
@@ -647,12 +758,320 @@ let liveAuctionStatusInitialReadComplete = false;
 let liveAuctionStatusRevision = -1;
 let liveAuctionStatusTimestamp = 0;
 let liveAuctionStatusChannel = null;
+let liveAuctionBroadcastChannel = null;
+let liveAuctionLocalBroadcastChannel = null;
+let liveAuctionBroadcastSetupPromise = null;
+let liveAuctionBroadcastReady = false;
+let liveAuctionPendingBroadcast = null;
+let liveAuctionLastBroadcastRev = -1;
+let liveAuctionLatestBroadcastPayload = null;
+let liveAuctionLastMessageAt = Date.now();
+let liveAuctionHeartbeatTimer = null;
+let liveAuctionLastActionAt = 0;
+const LIVE_AUCTION_SIGNAL_KEY = "kclwind_live_auction_signal";
 let liveAuctionStatusRetryTimer = null;
 let liveAuctionStatusFetch = null;
 let liveAuctionKeepaliveTimer = null;
 let liveAuctionSyncWarning = null;
 let liveAuctionSyncWarningOptions = null;
 let liveAuctionEvents = [];
+// Health of the live_auction row reads: when the last successful read was, so a viewer
+// that keeps failing to read the row can be told the auction may have ended.
+let liveAuctionLastReadAt = 0;
+let liveEndWarning = null;
+const backgroundAuctionSaveKeys = new Set();
+
+// One monotonic revision for EVERY publish to live_auction (start, next player, sale,
+// end, reset) so a later write always carries a higher rev than any earlier one.
+function nextLiveAuctionRevision() {
+  return Math.max(
+    Date.now(),
+    Number(liveAuctionRevision) + 1,
+    Number(liveAuctionStatusRevision) + 1,
+    (Number(liveAuctionRow?.rev) || 0) + 1
+  );
+}
+
+function liveCountsSnapshot() {
+  return {
+    sold: (db.auction.soldPlayers || []).length,
+    left: pendingPlayers().length,
+    unsold: (db.auction.unsoldPlayers || []).length,
+  };
+}
+
+function broadcastPayloadBytes(payload) {
+  try { return new Blob([JSON.stringify(payload)]).size; } catch { return 0; }
+}
+
+function markLiveAuctionAction() {
+  liveAuctionLastActionAt = performance.now();
+}
+
+function broadcastEventId(event) {
+  const matching = [...liveAuctionEvents].reverse().find(item =>
+    liveAuctionEventKey(item) === liveAuctionEventKey(event));
+  return matching?.id || `event-${Number(event?.ts) || Date.now()}`;
+}
+
+function buildLiveAuctionBroadcastPayload({ ended = false } = {}) {
+  const event = db.auction.lastEvent || {};
+  const currentPlayer = (db.players || []).find(player =>
+    String(player.id) === String(db.auction.stagePlayerId));
+  const changedTeam = event.team
+    ? db.teams.find(team => team && team.name === event.team)
+    : null;
+  const changedTeamId = changedTeam?.id == null ? null : String(changedTeam.id);
+  const teamRows = changedTeam
+    ? sortTeamSquad(getTeamSquad(changedTeam.name), changedTeam.id, db).map(player => {
+        const type = playerIsCaptainOf(player, changedTeam.id) ? "captain"
+          : playerIsIconOf(player, changedTeam.id) ? "icon" : "player";
+        return {
+          id: player.id,
+          name: player.name || "",
+          role: player.role || "Player",
+          type,
+          price: type === "player" ? (Number(player.soldPrice) || 0) : 0,
+        };
+      })
+    : [];
+  const payload = {
+    rev: Math.max(Date.now(), liveAuctionLastBroadcastRev + 1, Number(liveAuctionRevision) + 1),
+    live: !!db.auction.live,
+    ended: ended === true && !db.auction.live,
+    sentAt: Date.now(),
+    player: currentPlayer ? {
+      id: currentPlayer.id,
+      name: currentPlayer.name || "",
+      role: currentPlayer.role || "Player",
+      basePrice: Number(currentPlayer.basePrice) || 0,
+      photoUrl: playerRemotePhotoUrl(currentPlayer) || null,
+    } : null,
+    counts: liveCountsSnapshot(),
+    event: {
+      id: broadcastEventId(event),
+      type: String(event.type || "update"),
+      team: event.team || null,
+      player: event.player || null,
+      price: event.price == null || !Number.isFinite(Number(event.price)) ? null : Number(event.price),
+      ts: Number(event.ts) || Date.now(),
+    },
+    next: stageQueue.slice(0, 3).map(item => ({
+      id: item?.id ?? null,
+      photoUrl: playerRemotePhotoUrl(item) || null,
+    })),
+    squad: changedTeamId ? {
+      teamId: changedTeamId,
+      name: changedTeam.name || "",
+      remaining: remainingPurse(db, changedTeam),
+      count: teamRows.length,
+      rows: teamRows,
+    } : null,
+  };
+  payload.payloadBytes = broadcastPayloadBytes(payload);
+  return payload;
+}
+
+function applyLiveAuctionBroadcast(payload) {
+  if (!payload || typeof payload !== "object") return;
+  const rev = Number(payload.rev) || 0;
+  const isEnded = payload.ended === true || payload.event?.type === "ended";
+  const isPhotoPatch = payload.photoPatch === true;
+  if (!isEnded && !isPhotoPatch && rev <= liveAuctionLastBroadcastRev) return;
+  liveAuctionLastBroadcastRev = Math.max(liveAuctionLastBroadcastRev, rev);
+  liveAuctionLastMessageAt = Date.now();
+  const current = liveAuctionRow && typeof liveAuctionRow === "object" ? liveAuctionRow : {};
+  const squads = { ...(current.squads || {}) };
+  if (payload.squad?.teamId != null) squads[String(payload.squad.teamId)] = payload.squad;
+  const receivedAt = Date.now();
+  const state = {
+    ...current,
+    ...payload,
+    ts: receivedAt,
+    rev,
+    stagePlayerId: payload.player?.id ?? null,
+    nextPlayerId: payload.next?.[0]?.id ?? null,
+    nextPhotoUrl: payload.next?.[0]?.photoUrl || null,
+    lastEvent: payload.event || current.lastEvent || { type: "update", ts: receivedAt },
+    events: payload.event ? [payload.event] : (current.events || []),
+    squads,
+  };
+  console.info("[auction-timing] broadcast received", {
+    rev,
+    receiveMs: Math.max(0, receivedAt - (Number(payload.sentAt) || receivedAt)),
+    payloadBytes: Number(payload.payloadBytes) || broadcastPayloadBytes(payload),
+  });
+  acceptAuctionLiveStatus(state, true, true);
+}
+
+function sendLiveAuctionBroadcast(payload) {
+  if (!payload) return;
+  if (payload.event?.type !== "update" || payload.player?.id != null) {
+    liveAuctionLatestBroadcastPayload = payload;
+  }
+  liveAuctionPendingBroadcast = payload;
+  try { liveAuctionLocalBroadcastChannel?.postMessage({ payload }); } catch {}
+  try {
+    localStorage.setItem(LIVE_AUCTION_SIGNAL_KEY, JSON.stringify({ payload, sentAt: Date.now() }));
+  } catch {}
+  if (liveAuctionBroadcastChannel && liveAuctionBroadcastReady) {
+    if (liveAuctionPendingBroadcast === payload) liveAuctionPendingBroadcast = null;
+    const sentAt = performance.now();
+    liveAuctionBroadcastChannel.send({ type: "broadcast", event: "stage", payload })
+      .then(() => console.info("[auction-timing] broadcast send queued", {
+        sendMs: performance.now() - sentAt,
+        actionToSendMs: liveAuctionLastActionAt ? performance.now() - liveAuctionLastActionAt : null,
+        rev: payload.rev,
+        payloadBytes: payload.payloadBytes,
+      }))
+      .catch(error => console.warn("Could not send live auction broadcast.", error));
+  }
+}
+
+function startLiveAuctionBroadcast() {
+  if (!liveAuctionLocalBroadcastChannel && typeof BroadcastChannel !== "undefined") {
+    try {
+      liveAuctionLocalBroadcastChannel = new BroadcastChannel("kcl-live");
+      liveAuctionLocalBroadcastChannel.addEventListener("message", event =>
+        applyLiveAuctionBroadcast(event.data?.payload));
+    } catch {}
+  }
+  if (liveAuctionBroadcastSetupPromise) return liveAuctionBroadcastSetupPromise;
+  liveAuctionBroadcastSetupPromise = (async () => {
+    try {
+      const client = sbClient || await getSupabaseClient();
+      if (!client) return;
+      liveAuctionBroadcastChannel = client.channel("kcl-live", {
+        config: { broadcast: { self: false, ack: false } },
+      });
+      liveAuctionBroadcastChannel
+        .on("broadcast", { event: "stage" }, ({ payload }) => applyLiveAuctionBroadcast(payload))
+        .on("broadcast", { event: "ping" }, ({ payload }) => {
+          liveAuctionLastReadAt = Date.now();
+          liveAuctionLastMessageAt = Date.now();
+          if (payload?.rev) liveAuctionLastBroadcastRev = Math.max(liveAuctionLastBroadcastRev, Number(payload.rev) || 0);
+        })
+        .subscribe(status => {
+          if (status === "SUBSCRIBED") {
+            liveAuctionBroadcastReady = true;
+            if (session.role === "admin" && liveAuctionPendingBroadcast) {
+              const pending = liveAuctionPendingBroadcast;
+              liveAuctionPendingBroadcast = null;
+              sendLiveAuctionBroadcast(pending);
+            }
+          } else if (["CHANNEL_ERROR", "TIMED_OUT", "CLOSED"].includes(status)) {
+            liveAuctionBroadcastReady = false;
+            liveAuctionBroadcastChannel = null;
+            liveAuctionBroadcastSetupPromise = null;
+            refreshAuctionLiveStatus();
+            setTimeout(startLiveAuctionBroadcast, 0);
+          }
+        });
+    } catch (error) {
+      liveAuctionBroadcastSetupPromise = null;
+      console.warn("Could not subscribe to kcl-live broadcast.", error);
+    }
+  })();
+  return liveAuctionBroadcastSetupPromise;
+}
+
+function sendLiveAuctionPing() {
+  if (!liveAuctionBroadcastChannel || !liveAuctionBroadcastReady) return;
+  const payload = { rev: Math.max(Date.now(), liveAuctionRevision), sentAt: Date.now() };
+  liveAuctionBroadcastChannel.send({ type: "broadcast", event: "ping", payload })
+    .catch(error => console.warn("Could not send live auction heartbeat.", error));
+}
+
+// Write ONLY the small live_auction row (no squads, no photos) so viewers learn live /
+// ended within a second, independent of the heavy app_state save. Retries a few times
+// and resolves with the row on success, rejects after the last attempt.
+function writeLiveAuctionStatusRow(status, { retries = 3, intervalMs = 1000 } = {}) {
+  const row = { ...status, rev: nextLiveAuctionRevision(), ts: Date.now() };
+  liveAuctionRevision = row.rev;
+  liveAuctionRevisionInitialized = true;
+  liveAuctionLastReadAt = Date.now();
+  // React locally at once; the network write may still be in flight.
+  acceptAuctionLiveStatus(row, true, true);
+  const statusPayload = {
+    rev: row.rev,
+    live: row.live === true,
+    ended: row.ended === true,
+    sentAt: Date.now(),
+    player: null,
+    counts: row.counts || liveCountsSnapshot(),
+    event: {
+      id: `status-${row.rev}`,
+      type: row.ended ? "ended" : "update",
+      team: null,
+      player: null,
+      price: null,
+      ts: row.ts,
+    },
+    next: [],
+    squad: null,
+  };
+  statusPayload.payloadBytes = broadcastPayloadBytes(statusPayload);
+  sendLiveAuctionBroadcast(statusPayload);
+  const run = async () => {
+    const client = sbClient || await getSupabaseClient();
+    if (!client) throw new Error("Supabase is unavailable. Check the connection and retry.");
+    let lastError;
+    for (let attempt = 0; attempt < retries; attempt++) {
+      try {
+        const { error } = await client.from("live_auction")
+          .upsert({ id: 1, state: row, updated_at: new Date(row.ts).toISOString() });
+        if (error) throw error;
+        return row;
+      } catch (error) {
+        lastError = error;
+        if (attempt < retries - 1) await new Promise(resolve => setTimeout(resolve, intervalMs));
+      }
+    }
+    throw lastError;
+  };
+  return run();
+}
+
+// Defer heavy work (the big app_state save) off the click path and never run it twice
+// for the same key (i.e. the same click).
+function scheduleBackgroundAuctionSave(key, work) {
+  if (backgroundAuctionSaveKeys.has(key)) return;
+  backgroundAuctionSaveKeys.add(key);
+  const run = () => {
+    backgroundAuctionSaveKeys.delete(key);
+    try { work(); } catch (error) { console.error("Background save failed.", error); }
+  };
+  if (typeof window.requestIdleCallback === "function") {
+    window.requestIdleCallback(run, { timeout: 1500 });
+  } else {
+    setTimeout(run, 800);
+  }
+}
+
+function showLiveEndWarning() {
+  if (session.role !== "admin") return;
+  if (!liveEndWarning) {
+    const banner = document.createElement("div");
+    banner.setAttribute("role", "alert");
+    banner.style.cssText = "position:fixed;left:50%;transform:translateX(-50%);top:12px;z-index:11003;display:flex;align-items:center;gap:10px;padding:10px 14px;border:1px solid #dc2626;border-radius:10px;background:#7f1d1d;color:#fff;font:600 13px/1.3 sans-serif;box-shadow:0 6px 20px rgba(0,0,0,.35)";
+    const label = document.createElement("span");
+    label.textContent = "Could not tell viewers the auction ended.";
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.textContent = "Retry";
+    retry.style.cssText = "border:0;border-radius:7px;padding:5px 10px;background:#dc2626;color:#fff;font-weight:700;cursor:pointer";
+    retry.addEventListener("click", () => { clearLiveEndWarning(); endLiveAuction(); });
+    banner.append(label, retry);
+    document.body.appendChild(banner);
+    liveEndWarning = banner;
+  }
+  liveEndWarning.classList.remove("hidden");
+}
+
+function clearLiveEndWarning() {
+  liveEndWarning?.remove();
+  liveEndWarning = null;
+}
 
 function liveAuctionEventKey(event) {
   return [
@@ -675,8 +1094,11 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 function isAuctionLive() {
+  // Once the live_auction row has been read, it is the ONLY source of truth (ignore
+  // db.auction.live and any cached copy). The row means ended when `ended` is true OR
+  // `live` is false.
   if (liveAuctionRowReadable) {
-    return liveAuctionRow?.live === true;
+    return liveAuctionRow?.live === true && liveAuctionRow?.ended !== true;
   }
   if (document.getElementById("enter-auction")) return false;
   return !!db.auction.live;
@@ -700,18 +1122,25 @@ function acceptAuctionLiveStatus(state, readable, connected = readable) {
     ["live", "ended", "rev", "ts"].some(key =>
       Object.prototype.hasOwnProperty.call(state, key));
   if (readable && hasStatus) {
+    if (connected) liveAuctionLastMessageAt = Date.now();
     const revision = Number.isFinite(Number(state.rev)) ? Number(state.rev) : 0;
     const timestamp = Number(state.ts) || 0;
+    const isEnded = state.ended === true || state.live === false;
     const isNewAuction = state.live === true &&
       timestamp > liveAuctionStatusTimestamp && state.lastEvent?.type === "reset";
-    if (readable && revision <= liveAuctionStatusRevision && !isNewAuction) {
-      liveAuctionConnectionAvailable = !!connected;
-    } else {
+    // Accept genuinely newer revisions/timestamps. NEVER drop an ended row because its
+    // rev is not newer: an ended row whose ts is not older than the last live update is
+    // always honoured, so viewers cannot be stuck on the stage.
+    const acceptEnded = isEnded && timestamp > 0 && timestamp >= liveAuctionStatusTimestamp;
+    if (revision > liveAuctionStatusRevision || timestamp > liveAuctionStatusTimestamp ||
+        acceptEnded || isNewAuction) {
       liveAuctionRow = state;
       liveAuctionRowReadable = true;
-      liveAuctionStatusRevision = revision;
+      liveAuctionStatusRevision = Math.max(liveAuctionStatusRevision, revision);
       liveAuctionStatusTimestamp = Math.max(liveAuctionStatusTimestamp, timestamp);
       if (Array.isArray(state.events)) liveAuctionEvents = state.events.slice(-5);
+    } else {
+      liveAuctionConnectionAvailable = !!connected;
     }
   } else {
     liveAuctionConnectionAvailable = false;
@@ -738,6 +1167,8 @@ async function refreshAuctionLiveStatus() {
           timeout = setTimeout(() => reject(new Error("Timed out reading live auction status.")), 4000);
         }),
       ]).finally(() => clearTimeout(timeout));
+      // A successful read (even of an empty row) proves the connection works.
+      liveAuctionLastReadAt = Date.now();
       acceptAuctionLiveStatus(data?.state || null,
         !!data?.state && typeof data.state === "object", true);
     } catch (error) {
@@ -757,7 +1188,7 @@ function scheduleAuctionLiveStatusReconnect() {
   liveAuctionStatusRetryTimer = setTimeout(() => {
     liveAuctionStatusRetryTimer = null;
     subscribeAuctionLiveStatus();
-  }, 1500);
+  }, 250);
 }
 
 async function subscribeAuctionLiveStatus() {
@@ -770,6 +1201,12 @@ async function subscribeAuctionLiveStatus() {
         { event: "*", schema: "public", table: "live_auction", filter: "id=eq.1" },
         payload => {
           if (payload.new?.state && typeof payload.new.state === "object") {
+            const receivedAt = Date.now();
+            liveAuctionLastReadAt = Date.now();
+            console.info("[auction-timing] postgres realtime received", {
+              receiveMs: Math.max(0, receivedAt - (Number(payload.new.state.ts) || receivedAt)),
+              rev: payload.new.state.rev,
+            });
             acceptAuctionLiveStatus(payload.new.state, true);
           } else {
             refreshAuctionLiveStatus();
@@ -796,27 +1233,35 @@ let liveAuctionSyncStarted = false;
 function startAuctionLiveStatusSync() {
   if (liveAuctionSyncStarted) return;
   liveAuctionSyncStarted = true;
+  startLiveAuctionBroadcast();
+  window.addEventListener("storage", event => {
+    if (event.key !== LIVE_AUCTION_SIGNAL_KEY || !event.newValue) return;
+    try {
+      const saved = JSON.parse(event.newValue);
+      applyLiveAuctionBroadcast(saved.payload || saved.state);
+    } catch {}
+  });
   refreshAuctionLiveStatus();
   subscribeAuctionLiveStatus();
-  const isTeamsPage = !!document.getElementById("teams-list") && !document.getElementById("ao-exit");
-  if (isTeamsPage) {
-    let idleTicks = 0;
-    setInterval(() => {
-      if (document.visibilityState === "hidden") return;
-      if (isAuctionLive()) {
-        idleTicks = 0;
+  if (!liveAuctionHeartbeatTimer) {
+    liveAuctionHeartbeatTimer = setInterval(() => {
+      if (session.role === "admin") {
+        if (db.auction.live) sendLiveAuctionPing();
+      } else if (Date.now() - liveAuctionLastMessageAt >= 12000) {
+        liveAuctionConnectionAvailable = false;
+        notifyAuctionLiveStatus();
         refreshAuctionLiveStatus();
-      } else {
-        idleTicks++;
-        if (idleTicks >= 2) {
-          idleTicks = 0;
-          refreshAuctionLiveStatus();
-        }
       }
-    }, 2000);
-  } else {
-    setInterval(refreshAuctionLiveStatus, 3000);
+    }, 5000);
   }
+  // Poll frequently while the page is visible as a safety net for captain/viewer tabs
+  // when the realtime channel is delayed or temporarily unavailable. The channel is
+  // still the primary path; this only bounds the fallback latency.
+  const liveStatusPollInterval = 1000;
+  setInterval(() => {
+    if (document.visibilityState === "hidden") return;
+    refreshAuctionLiveStatus();
+  }, liveStatusPollInterval);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") refreshAuctionLiveStatus();
   });
@@ -916,6 +1361,11 @@ function buildLiveAuctionSquads() {
 }
 
 function publishLiveAuctionState({ resetRevision = false, ended = false } = {}) {
+  // Fast path: send only the changed stage/player/counts before any full squad build
+  // or persistence work. The full row below remains the late-join backup.
+  const fastPayload = buildLiveAuctionBroadcastPayload({ ended });
+  liveAuctionRevision = Math.max(liveAuctionRevision, Number(fastPayload.rev) || 0);
+  sendLiveAuctionBroadcast(fastPayload);
   const writeOptions = { resetRevision, ended };
   const auctionEvent = db.auction.lastEvent || {};
   const selectedTeam = db.teams.find(team => team.name === squadTeamName) ||
@@ -960,6 +1410,11 @@ function publishLiveAuctionState({ resetRevision = false, ended = false } = {}) 
     nextPlayerId: stageQueue[0]?.id ?? null,
     // Public Storage URL of the next player's photo (URL only, never the image).
     nextPhotoUrl: playerRemotePhotoUrl(nextStagePlayer) || null,
+    // Next three players so viewers can preload their photos before they reach the stage.
+    next: stageQueue.slice(0, 3).map(item => ({
+      id: item?.id ?? null,
+      photoUrl: playerRemotePhotoUrl(item) || null,
+    })),
     ended: ended === true && !db.auction.live,
     startedAt: Number(db.auction.liveAt) || 0,
     player: currentPlayer ? {
@@ -992,44 +1447,17 @@ function publishLiveAuctionState({ resetRevision = false, ended = false } = {}) 
     playersCount: selectedSquadEntry ? selectedSquadEntry.count : squad.length,
     ts: Date.now(),
   };
+  // The full state is persisted as a backup after the small broadcast fast path.
+  state.rev = nextLiveAuctionRevision();
+  liveAuctionRevision = state.rev;
+  liveAuctionRevisionInitialized = true;
 
   const write = async () => {
     let client;
+    const writeStartedAt = performance.now();
     try {
       client = sbClient || await getSupabaseClient();
       if (!client) throw new Error("Supabase client is unavailable.");
-      if (!liveAuctionRevisionInitialized) {
-        liveAuctionRevision = Math.max(0, liveAuctionStatusRevision);
-        if (liveAuctionRevision === 0) {
-          let timeout;
-          try {
-            const request = client
-              .from("live_auction").select("state").eq("id", 1).maybeSingle();
-            const { data, error } = await Promise.race([
-              request,
-              new Promise((resolve, reject) => {
-                timeout = setTimeout(() => reject(new Error("Timed out reading the live auction revision.")), 2000);
-              }),
-            ]).finally(() => clearTimeout(timeout));
-            if (error) throw error;
-            liveAuctionRevision = Math.max(0, Number(data?.state?.rev) || 0);
-          } catch (error) {
-            console.warn("Could not read the live auction revision; using a fresh revision.", error);
-          }
-        }
-        liveAuctionRevisionInitialized = true;
-      }
-
-      const previousRevision = Math.max(
-        liveAuctionRevision,
-        liveAuctionStatusRevision,
-        Number(liveAuctionRow?.rev) || 0
-      );
-      state.rev = resetRevision
-        ? (previousRevision > 0 ? previousRevision + 1 : Date.now())
-        : previousRevision + 1;
-      liveAuctionRevision = state.rev;
-
       let lastError;
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
@@ -1040,6 +1468,13 @@ function publishLiveAuctionState({ resetRevision = false, ended = false } = {}) 
           });
           if (error) throw error;
           setLiveAuctionSyncWarning(false);
+          liveAuctionLastReadAt = Date.now();
+          console.info("[auction-timing] live_auction write finished", {
+            writeMs: performance.now() - writeStartedAt,
+            actionToWriteMs: liveAuctionLastActionAt ? performance.now() - liveAuctionLastActionAt : null,
+            payloadBytes: JSON.stringify(state).length,
+            rev: state.rev,
+          });
           acceptAuctionLiveStatus(state, true, true);
           return;
         } catch (error) {
@@ -1054,7 +1489,25 @@ function publishLiveAuctionState({ resetRevision = false, ended = false } = {}) 
     }
   };
 
-  liveAuctionWriteQueue = liveAuctionWriteQueue.then(write, write);
+  // The admin can produce a SOLD/UNSOLD state and a next-player state within a
+  // fraction of a second. Do not make viewers wait for every intermediate payload:
+  // keep the latest pending state, while retaining its event history for the toast.
+  liveAuctionPendingWrite = write;
+  if (liveAuctionWriteDraining) return;
+  liveAuctionWriteDraining = true;
+  liveAuctionWriteQueue = (async () => {
+    while (liveAuctionPendingWrite) {
+      const pendingWrite = liveAuctionPendingWrite;
+      liveAuctionPendingWrite = null;
+      try {
+        await pendingWrite();
+      } catch (error) {
+        console.error("Could not drain live auction state write.", error);
+      }
+    }
+  })().finally(() => {
+    liveAuctionWriteDraining = false;
+  });
 }
 
 function slugifyTournamentName(value) {
@@ -2028,7 +2481,7 @@ function celebrationParticles(type, count) {
 
 function celebrationConfetti(type) {
   const mobile = window.matchMedia && window.matchMedia("(max-width: 700px)").matches;
-  const count = type === "six" ? (mobile ? 60 : 80) : (mobile ? 40 : 60);
+  const count = mobile ? 40 : 60;
   const colors = type === "four" ? ["#ffffff", "#bfdbfe", "#60a5fa"]
     : type === "six" ? ["#f5c542", "#fbbf24", "#ef4444", "#ffffff"]
     : ["#ef4444", "#fecaca", "#ffffff"];
@@ -4203,6 +4656,76 @@ function renderSquadTableRowHtml(row, index, isNew) {
   </tr>`;
 }
 
+const squadViews = new WeakMap();
+function drawStageSquad(body, teamId, rows) {
+  if (!body) return;
+  let view = squadViews.get(body);
+  if (!view) {
+    view = {teamId, entries:new Map(), frame:0, exit:null};
+    squadViews.set(body,view);
+  }
+  view.draw = () => {
+    const switched = view.teamId !== teamId;
+    const highlight = !switched && view.drawn;
+    view.teamId = teamId;
+    view.drawn = true;
+    if (switched || !view.entries.size) body.replaceChildren();
+    if (switched) view.entries.clear();
+    const fresh = new Map();
+    rows.forEach((row,index) => {
+      const key = String(row.id || row.name);
+      const sig = JSON.stringify([row.name,row.typeLabel,row.priceText]);
+      let entry = view.entries.get(key);
+      if (!entry || entry.sig !== sig || entry.photo !== row.photo) {
+        const template = document.createElement("template");
+        template.innerHTML = renderSquadTableRowHtml(row,index,highlight && !entry);
+        const node = template.content.firstElementChild;
+        entry?.node.remove();
+        entry = {node,sig,photo:row.photo};
+      }
+      if (entry.node !== body.children[index]) body.insertBefore(entry.node,body.children[index] || null);
+      if (entry.node.cells[0].textContent !== String(index+1)) entry.node.cells[0].textContent = index+1;
+      fresh.set(key,entry);
+    });
+    view.entries.forEach((entry,key) => { if (!fresh.has(key)) entry.node.remove(); });
+    view.entries = fresh;
+    if (!rows.length) {
+      const cell = body.insertRow().insertCell();
+      cell.colSpan = 4;
+      cell.className = "squad-empty";
+      cell.textContent = "No squad yet";
+    }
+    if (switched) auctionMotion(body,[{opacity:0},{opacity:1}],160);
+  };
+  if (view.frame || view.exit) return;
+  view.frame = requestAnimationFrame(() => {
+    view.frame = 0;
+    if (view.teamId === teamId) return view.draw();
+    view.exit = auctionMotion(body,[{opacity:1},{opacity:0}],120);
+    view.exit.onfinish = () => { view.exit = null; view.draw(); };
+  });
+}
+
+function rollStageLabel(node,text) {
+  if (!node || node.textContent === text) return;
+  const previous = node.textContent.match(/[\d,]+/g) || [];
+  const parts = document.createDocumentFragment();
+  let index = 0;
+  for (const part of text.split(/([\d,]+)/)) {
+    if (!/^\d/.test(part)) { parts.append(part); continue; }
+    const digit = document.createElement("span");
+    digit.className = "auction-number";
+    digit.textContent = part;
+    parts.append(digit);
+    if (previous[index] && previous[index] !== part) {
+      auctionMotion(digit,[{opacity:.4,transform:"translateY(6px)"},{opacity:1,transform:"none"}],200);
+      if (node.closest(".squad-foot")) auctionMotion(node,[{boxShadow:"0 0 7px #eaba5588"},{boxShadow:"0 0 0 transparent"}],200);
+    }
+    index++;
+  }
+  node.replaceChildren(parts);
+}
+
 function renderSquadPanel(data) {
   if (!aoSquadBody || !data) return;
   const teams = data.teams || [];
@@ -4234,11 +4757,9 @@ function renderSquadPanel(data) {
         priceText: typeLabel === "Player" ? fmtPoints(player.soldPrice || 0) : "Nil",
       };
     });
-  aoSquadBody.innerHTML = rows.length
-    ? rows.map((r, i) => renderSquadTableRowHtml(r, i, r.id && r.id === lastSoldRowId)).join("")
-    : `<tr><td colspan="4" class="squad-empty">No squad yet</td></tr>`;
-  if (aoSquadPurse) aoSquadPurse.textContent = `Remaining Points: ${fmtPoints(remainingPurse(data, team))}`;
-  if (aoSquadCount) aoSquadCount.textContent = `Players: ${rows.length}`;
+  drawStageSquad(aoSquadBody,team.id,rows);
+  rollStageLabel(aoSquadPurse,`Remaining Points: ${fmtPoints(remainingPurse(data, team))}`);
+  rollStageLabel(aoSquadCount,`Players: ${rows.length}`);
 }
 
 function renderViewerSquadFromData(data, teamId, prevRowIdsMap = null, teamSwitched = false) {
@@ -4294,11 +4815,9 @@ function renderViewerSquadFromData(data, teamId, prevRowIdsMap = null, teamSwitc
   if (prevRowIdsMap) {
     prevRowIdsMap.set(selectedKey, new Set(rows.map(row => String(row.id))));
   }
-  squadBody.innerHTML = rows.length
-    ? rows.map((row, index) => renderSquadTableRowHtml(row, index, newRowIds.has(String(row.id)))).join("")
-    : `<tr><td colspan="4" class="squad-empty">No squad yet</td></tr>`;
-  if (squadPurse) squadPurse.textContent = `Remaining Points: ${fmtPoints(remainingPurse(data, team))}`;
-  if (squadCount) squadCount.textContent = `Players: ${rows.length}`;
+  drawStageSquad(squadBody,team.id,rows);
+  rollStageLabel(squadPurse,`Remaining Points: ${fmtPoints(remainingPurse(data, team))}`);
+  rollStageLabel(squadCount,`Players: ${rows.length}`);
 }
 
 function donePlayerIds() {
@@ -4337,21 +4856,90 @@ function updateUndoSaleButton() {
   aoUndoSaleBtn.disabled = celebrating;
 }
 
+const auctionReducedMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+function auctionMotion(node, frames, duration, delay = 0) {
+  if (!node) return;
+  const reduced = auctionReducedMotion();
+  return node.animate(reduced ? frames.map(({opacity = 1}) => ({opacity})) : frames,
+    {duration: reduced ? 120 : duration, delay: reduced ? 0 : delay, easing: "ease-out", fill: "backwards"});
+}
+
+function prepareStageLayer(playerId) {
+  const wrap = aoPhoto.parentElement;
+  let layer = wrap.closest(".auction-player-layer");
+  if (!layer) {
+    const stack = document.createElement("div");
+    stack.className = "auction-player-stack";
+    layer = document.createElement("div");
+    layer.className = "auction-player-layer";
+    wrap.before(stack);
+    stack.append(layer);
+    layer.append(wrap, aoName, aoDetails);
+  }
+  if (layer.dataset.player === String(playerId)) return false;
+  layer.parentElement.querySelector(".auction-outgoing")?.remove();
+  if (layer.dataset.player) {
+    const ghost = layer.cloneNode(true);
+    ghost.classList.add("auction-outgoing");
+    ghost.inert = true;
+    ghost.setAttribute("aria-hidden", "true");
+    ghost.querySelectorAll("[id]").forEach(n => n.removeAttribute("id"));
+    layer.before(ghost);
+    auctionMotion(ghost, [{opacity:1,transform:"translateX(0)"},{opacity:0,transform:"translateX(-24px)"}],180)
+      .onfinish = () => ghost.remove();
+  }
+  layer.dataset.player = String(playerId);
+  layer.getAnimations().forEach(a => a.cancel());
+  auctionMotion(layer,[{opacity:0,transform:"translateX(24px)"},{opacity:1,transform:"none"}],280);
+  return true;
+}
+
+function enterStageLabels() {
+  [aoName,...aoDetails.children].forEach((node,i) =>
+    auctionMotion(node,[{opacity:0,transform:"translateY(8px)"},{opacity:1,transform:"none"}],200,i*40));
+}
+
+async function decodedStagePhoto(src, onLateDecode) {
+  const image = new Image();
+  image.src = src;
+  let timer;
+  try {
+    const decoded = image.decode().then(() => true, () => false);
+    const result = await Promise.race([decoded,
+      new Promise(resolve => { timer = setTimeout(() => resolve(null),600); })]);
+    if (result === null) decoded.then(ready => { if (ready) onLateDecode(); });
+    return result === true;
+  } catch { return false; }
+  finally { clearTimeout(timer); }
+}
+
 function showConfetti() {
   if (!confettiLayer) return;
-  confettiLayer.innerHTML = "";
+  const old = confettiLayer.lastElementChild;
+  if (old) auctionMotion(old,[{opacity:1},{opacity:0}],150).onfinish = () => old.remove();
+  const batch = document.createElement("div");
+  const pieces = document.createDocumentFragment();
   confettiLayer.classList.remove("hidden");
   const colors = ["#d90429", "#16a34a", "#f59e0b", "#3b82f6", "#a855f7", "#facc15", "#ec4899"];
-  for (let i = 0; i < 90; i++) {
+  const count = auctionReducedMotion() ? 1 : matchMedia("(max-width: 700px)").matches ? 40 : 60;
+  for (let i = 0; i < count; i++) {
     const p = document.createElement("div");
     p.className = "confetti-piece";
     p.style.left = Math.random() * 100 + "%";
     p.style.background = colors[i % colors.length];
-    p.style.animationDelay = (Math.random() * 0.4) + "s";
+    p.style.animationDelay = (Math.random() * 70) + "ms";
     p.style.transform = `rotate(${Math.random() * 360}deg)`;
-    confettiLayer.appendChild(p);
+    pieces.appendChild(p);
   }
-  setTimeout(() => confettiLayer.classList.add("hidden"), 1500);
+  batch.append(pieces);
+  batch.addEventListener("animationend", event => {
+    event.target.remove();
+    if (!batch.children.length) batch.remove();
+  });
+  confettiLayer.append(batch);
+  auctionMotion(aoPhoto.closest(".stage-main"), [{boxShadow:"inset 0 0 0 transparent"},
+    {boxShadow:"inset 0 0 16px #eab84a66"}, {boxShadow:"inset 0 0 0 transparent"}],400);
 }
 
 function shuffle(arr) {
@@ -4365,6 +4953,20 @@ function shuffle(arr) {
 
 function showStagePlayer(p) {
   stageCurrent = p;
+  requestAnimationFrame(() => {
+    if (stageCurrent === p && isStagePlayerId(p.id)) renderAdminStagePlayer(p);
+  });
+  db.auction.stagePlayerId = p.id;
+  publishLiveAuctionState();
+  saveDB(db);
+  scheduleStagePhotoWork(p, stageQueue.slice(0, 3));
+  for (const next of stageQueue.slice(0,3)) {
+    if (isRemotePhotoSrc(next?.photoUrl)) new Image().src = next.photoUrl;
+  }
+}
+
+function renderAdminStagePlayer(p) {
+  const changed = prepareStageLayer(p.id);
   aoSoldBtn.classList.remove("hidden");
   aoUnsoldBtn?.classList.remove("hidden");
   aoSkipBtn?.classList.remove("hidden");
@@ -4373,8 +4975,14 @@ function showStagePlayer(p) {
   if (p.photoUrl || p.photo) {
     const stagePhotoSrc = playerPhotoSrc(p);
     aoPhoto.dataset.playerId = String(p.id ?? "");
-    if (aoPhoto.getAttribute("src") !== stagePhotoSrc) aoPhoto.src = stagePhotoSrc;
-    aoPhoto.classList.remove("hidden");
+    if (changed) aoPhoto.classList.add("hidden");
+    const reveal = () => requestAnimationFrame(() => {
+      if (stageCurrent !== p || !isStagePlayerId(p.id)) return;
+      aoPhoto.src = stagePhotoSrc;
+      aoPhoto.classList.remove("hidden");
+      auctionMotion(aoPhoto,[{opacity:0},{opacity:1}],250);
+    });
+    decodedStagePhoto(stagePhotoSrc,reveal).then(ready => { if (ready) reveal(); });
   } else {
     aoPhoto.removeAttribute("src");
     aoPhoto.classList.add("hidden");
@@ -4382,16 +4990,13 @@ function showStagePlayer(p) {
   aoName.textContent = p.name || "—";
   const sold = (db.auction.soldPlayers || []).length;
   const unsold = (db.auction.unsoldPlayers || []).length;
-  aoCounter.textContent = `${sold} sold · ${pendingPlayers().length} left · ${unsold} unsold`;
+  rollStageLabel(aoCounter,`${sold} sold · ${pendingPlayers().length} left · ${unsold} unsold`);
   aoDetails.innerHTML = `
     <span class="badge">${esc(p.role || "Player")}</span>
     <span class="stage-price">Base: ${fmtPoints(p.basePrice)}</span>
     ${p.soldTo ? `<div class="stage-team">${esc(p.soldTo)}</div>` : ""}`;
 
-  // Publish current player for mirrored viewers
-  db.auction.stagePlayerId = p.id;
-  saveDB(db);
-  publishLiveAuctionState();
+  if (changed) enterStageLabels();
 }
 
 function showUnsoldSummary() {
@@ -4414,8 +5019,8 @@ function showUnsoldSummary() {
   }
   db.auction.stagePlayerId = null;
   db.auction.lastEvent = { type: "done", ts: Date.now() };
-  saveDB(db);
   publishLiveAuctionState();
+    saveDB(db);
 }
 
 function showNextStagePlayer() {
@@ -4428,8 +5033,8 @@ function showNextStagePlayer() {
       db.auction.unsoldPlayers = [];
       stageQueue = shuffle(again);
       db.auction.lastEvent = { type: "reauction", ts: Date.now(), count: again.length };
-      saveDB(db);
       publishLiveAuctionState();
+      saveDB(db);
       renderSquadPanel(db);
       stageToast(`🔁 ${again.length} unsold player(s) back in the draw`, "skip");
       showStagePlayer(stageQueue.shift());
@@ -4446,8 +5051,8 @@ function showNextStagePlayer() {
     aoDetails.innerHTML = "<div class='stage-team'>Get ready 👀</div>";
     db.auction.stagePlayerId = null;
     db.auction.lastEvent = { type: "unsold-soon", ts: Date.now() };
-    saveDB(db);
     publishLiveAuctionState();
+    saveDB(db);
     setTimeout(() => {
       if (!stageQueue.length && overlay && !overlay.classList.contains("hidden")) {
         showUnsoldSummary();
@@ -4508,18 +5113,70 @@ function closeAuctionStage() {
 }
 
 // Admin stage toast (viewport-fixed, same look as viewer)
-const aoMsgEl = document.getElementById("ao-message");
-let stageMsgTimer = null;
-function stageToast(text, type) {
-  if (!aoMsgEl) return;
-  aoMsgEl.textContent = text;
-  aoMsgEl.className = "ao-message show " + type;
-  clearTimeout(stageMsgTimer);
-  stageMsgTimer = setTimeout(() => aoMsgEl.classList.remove("show"), 2600);
+const stageMessages = [];
+let activeStageToast = false, stageToastLeaving = false, stageToastTimer;
+function stageToast(text, type, sale = null) {
+  stageMessages.push({text,type,sale});
+  if (!activeStageToast) {
+    activeStageToast = true;
+    requestAnimationFrame(presentStageToast);
+  } else if (!stageToastLeaving && document.querySelector("#live-auction-toast.is-visible")) {
+    dismissStageToast(120);
+  }
+}
+
+function dismissStageToast(ms) {
+  if (stageToastLeaving) return;
+  stageToastLeaving = true;
+  clearTimeout(stageToastTimer);
+  const el = document.getElementById("live-auction-toast");
+  auctionMotion(el,[{opacity:1},{opacity:0,transform:"translate(-50%,-20px)"}],ms).onfinish = () => {
+    el.classList.add("hidden");
+    el.classList.remove("is-visible");
+    stageToastLeaving = false;
+    if (stageMessages.length) presentStageToast();
+    else activeStageToast = false;
+  };
+}
+
+function presentStageToast() {
+  let el = document.getElementById("live-auction-toast");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "live-auction-toast";
+    el.setAttribute("role","status");
+    document.body.append(el);
+  }
+  const {text,type,sale} = stageMessages.shift();
+  const duration = type === "sold" ? 4000 : 3000;
+  const bar = document.createElement("i");
+  bar.className = "auction-toast-progress";
+  const label = document.createElement("span");
+  label.textContent = text;
+  if (type === "sold" && sale) {
+    const badge = document.createElement("strong");
+    badge.className = "auction-sale-badge";
+    badge.textContent = "★ SOLD";
+    const player = document.createElement("b");
+    player.textContent = sale.player;
+    const destination = document.createElement("span");
+    destination.textContent = "To " + sale.team + (sale.points ? " · " + sale.points : "");
+    label.className = "auction-sale-announcement";
+    label.replaceChildren(badge,player,destination);
+  }
+  el.replaceChildren(label,bar);
+  el.className = "live-auction-toast is-visible " + type;
+  if (!auctionReducedMotion()) bar.animate([{transform:"scaleX(1)"},{transform:"scaleX(0)"}],{duration,fill:"forwards"});
+  if (type === "sold") {
+    auctionMotion(label,[{transform:"scale(1)"},{transform:"scale(1.04)"},{transform:"scale(1)"}],300);
+    requestAnimationFrame(showConfetti);
+  }
+  stageToastTimer = setTimeout(() => dismissStageToast(stageMessages.length ? 120 : 220),stageMessages.length ? 120 : duration);
 }
 
 function markStagePlayerUnsold() {
   if (!stageCurrent || celebrating) return false;
+  markLiveAuctionAction();
   const player = stageCurrent;
   assignPlayerToTeam(player.id, "— None —");
   db.auction.unsoldPlayers = db.auction.unsoldPlayers || [];
@@ -4527,8 +5184,8 @@ function markStagePlayerUnsold() {
     db.auction.unsoldPlayers.push(player.id);
   }
   db.auction.lastEvent = { type: "unsold", player: player.name, ts: Date.now() };
-  saveDB(db);
   publishLiveAuctionState();
+  saveDB(db);
   renderSquadPanel(db);
   stageToast(`${player.name} — UNSOLD`, "unsold");
   showNextStagePlayer();
@@ -4565,6 +5222,7 @@ if (overlay) {
       return;
     }
     if (aoPriceError) aoPriceError.classList.add("hidden");
+    markLiveAuctionAction();
     celebrating = true;
 
     // Mark sold + record team + price
@@ -4585,26 +5243,32 @@ if (overlay) {
     squadTeamName = teamName;
     lastSoldRowId = stageCurrent.id;
     db.auction.lastEvent = { type: "sold", team: teamName, player: stageCurrent.name, price: soldPrice, pid: stageCurrent.id, ts: Date.now() };
-    saveDB(db);
     publishLiveAuctionState();
+    saveDB(db);
     renderSquadPanel(db);
-    stageToast(`SOLD to ${teamName} · ${stageCurrent.name} · ${fmtPoints(soldPrice)}`, "sold");
+    stageToast(`SOLD to ${teamName}`, "sold", {
+      player: stageCurrent.name, team: teamName, points: fmtPoints(soldPrice),
+    });
 
-    // Celebration, then auto-advance
-    showConfetti();
+    // Keep the celebration visible, but publish the next player almost immediately so
+    // captain/viewer tabs do not wait for the admin animation before updating.
+    aoConfirmBtn.disabled = true;
     aoTeamPicker?.classList.add("hidden");
     setTimeout(() => {
       celebrating = false;
+      aoConfirmBtn.disabled = false;
       updateUndoSaleButton();
       showNextStagePlayer();
-    }, 1400);
+    }, 150);
   });
 
   aoUndoSaleBtn?.addEventListener("click", undoLastAuctionSale);
 
   // UNSOLD → mark unsold → next player
   aoUnsoldBtn?.addEventListener("click", () => {
-    markStagePlayerUnsold();
+    aoUnsoldBtn.disabled = true;
+    try { markStagePlayerUnsold(); }
+    finally { aoUnsoldBtn.disabled = false; }
   });
 
   aoSoldPanelUnsoldBtn?.addEventListener("click", () => {
@@ -4661,13 +5325,10 @@ if (overlay) {
   });
 
   aoCloseBtn?.addEventListener("click", () => {
-    // Also end the auction entirely
-    db.auction.live = false;
-    db.auction.lastEvent = { type: "ended", ts: Date.now() };
-    saveDB(db);
-    closeAuctionStage();
-    publishLiveAuctionState({ ended: true });
-    refreshAuctionLiveUI();
+    // The stage "End Auction" button uses the same instant fast path as the page button.
+    aoCloseBtn.disabled = true;
+    try { endLiveAuction(); }
+    finally { aoCloseBtn.disabled = false; }
   });
 }
 
@@ -4675,7 +5336,6 @@ if (overlay) {
 function initViewerStage() {
   // The viewer-only Exit button identifies the read-only mirror page.
   if (!document.getElementById("ao-exit")) return;
-  const msgEl = document.getElementById("live-auction-toast");
   const vOverlay = document.getElementById("auction-overlay");
   const vPhoto = document.getElementById("ao-photo");
   const vPhotoPlaceholder = document.getElementById("ao-photo-placeholder");
@@ -4691,12 +5351,12 @@ function initViewerStage() {
   const vEnded = document.getElementById("auction-ended-screen");
   const vEndedCount = document.getElementById("auction-ended-count");
   const vEndedTitle = document.getElementById("auction-ended-title");
+  const vConnLost = document.getElementById("live-connection-lost");
+  const vConnRefresh = document.getElementById("live-connection-refresh");
   const viewerOpenedAt = Date.now();
   let lastPlayerId = null, lastEventTs = 0, firstState = true, firstEventsState = true;
   const shownEventIds = new Set();
   const shownEventKeys = new Set();
-  const toastQueue = [];
-  let toastActive = false;
   let currentLiveState = null;
   let currentLiveMetadata = {
     connected: liveAuctionConnectionAvailable,
@@ -4705,8 +5365,10 @@ function initViewerStage() {
   };
   let lastResetEventTs = 0;
   let photoRequestGeneration = 0;
+  let stagePhotoToken = 0;
   const photoCache = new Map();
   const photoRequests = new Map();
+  const photoFallbackTimers = new Map();
   const missingPlayerFetches = new Set();
   // Storage URLs that failed to load twice — never retried again, only the placeholder.
   const failedPhotoUrls = new Set();
@@ -4748,33 +5410,11 @@ function initViewerStage() {
   });
 
   function showMsg(text, type) {
-    if (!msgEl) return;
-    enqueueToast({ text, type, duration: 2600 });
-  }
-
-  function displayNextToast() {
-    if (!msgEl || !toastQueue.length) {
-      toastActive = false;
-      return;
-    }
-    toastActive = true;
-    const toast = toastQueue.shift();
-    if (toast.confetti) showConfetti();
-    msgEl.textContent = toast.text;
-    msgEl.className = `live-auction-toast ${toast.type || "info"}`;
-    requestAnimationFrame(() => msgEl.classList.add("is-visible"));
-    setTimeout(() => {
-      msgEl.classList.remove("is-visible");
-      setTimeout(() => {
-        msgEl.classList.add("hidden");
-        displayNextToast();
-      }, 180);
-    }, toast.duration);
+    stageToast(text,type);
   }
 
   function enqueueToast(toast) {
-    toastQueue.push(toast);
-    if (!toastActive) displayNextToast();
+    stageToast(toast.text,toast.type,toast.sale);
   }
 
   function processLiveAuctionEvents(state) {
@@ -4805,7 +5445,7 @@ function initViewerStage() {
           text: parts.join(" · "),
           type: "sold",
           duration: 4000,
-          confetti: true,
+          sale: { player, team: event.team || "team", points: parts[2] || "" },
         });
       } else if (type === "unsold") {
         enqueueToast({ text: `${player} is UNSOLD`, type: "unsold", duration: 3000 });
@@ -4819,8 +5459,13 @@ function initViewerStage() {
 
   function clearPlayer() {
     lastPlayerId = null;
+    const layer = vName.closest(".auction-player-layer");
+    if (layer) delete layer.dataset.player;
+    stagePhotoToken++;
     vPhoto?.removeAttribute("src");
     vPhoto?.classList.add("hidden");
+    vPhoto?.classList.remove("is-preview");
+    vPhoto?.classList.remove("is-fading");
     vPhoto?.removeAttribute("data-player-id");
     vPhotoPlaceholder?.classList.add("hidden");
     if (vName) vName.textContent = "Waiting for players…";
@@ -4847,7 +5492,10 @@ function initViewerStage() {
 
   function updateSyncStatus(metadata, stale = false) {
     if (!vSyncStatus) return;
-    if (metadata?.connected && metadata?.readable && !stale) {
+    // Treat a gap of 12s+ since the last successful row read as "Reconnecting...".
+    const age = liveAuctionLastReadAt ? Date.now() - liveAuctionLastReadAt : Infinity;
+    const staleRead = stale || age >= 12000;
+    if (metadata?.connected && metadata?.readable && !staleRead) {
       vSyncStatus.classList.add("hidden");
       return;
     }
@@ -4855,10 +5503,22 @@ function initViewerStage() {
     vSyncStatus.classList.remove("hidden");
   }
 
+  // If the viewer cannot read the row for 15s in a row, it may have ended — say so
+  // instead of leaving the stage looking live.
+  function updateConnectionLost() {
+    if (!vConnLost) return;
+    const age = liveAuctionLastMessageAt ? Date.now() - liveAuctionLastMessageAt : Infinity;
+    const lost = liveAuctionStatusInitialReadComplete && liveAuctionLastMessageAt > 0 &&
+      age >= 12000 && isAuctionLive();
+    vConnLost.classList.toggle("hidden", !lost);
+  }
+
   function showPhotoPlaceholder(player) {
     if (!vPhotoPlaceholder) return;
     vPhoto?.removeAttribute("src");
     vPhoto?.classList.add("hidden");
+    vPhoto?.classList.remove("is-preview");
+    vPhoto?.classList.remove("is-fading");
     vPhotoPlaceholder.classList.remove("hidden");
     const words = String(player?.name || "").trim().split(/\s+/).filter(Boolean);
     const initials = words.length > 1
@@ -4877,64 +5537,129 @@ function initViewerStage() {
     img.src = src;
   }
 
-  function showPlayerPhoto(playerId, player) {
-    // The Storage URL published in the live state wins; the cached data-URL photo is
-    // only used for players that have not been migrated yet.
-    const remote = player && isRemotePhotoSrc(player.photoUrl) ? String(player.photoUrl) : "";
-    const cached = photoCache.get(String(playerId));
-    const photo = remote || cached || "";
-    if (!photo || !vPhoto) {
-      showPhotoPlaceholder(player);
-      return;
-    }
-    vPhoto.dataset.playerId = String(playerId);
-    if (failedPhotoUrls.has(photo)) {
-      showPhotoPlaceholder(player);
-      return;
-    }
-    if (vPhoto.getAttribute("src") !== photo) {
-      delete vPhoto.dataset.photoRetried;
-      // Keep the neutral initials placeholder on screen while the photo loads.
-      showPhotoPlaceholder(player);
-      vPhoto.src = photo;
-      if (vPhoto.complete && vPhoto.naturalWidth > 0) {
-        vPhoto.classList.remove("hidden");
-        vPhotoPlaceholder?.classList.add("hidden");
-      }
-      return;
-    }
+  function withCacheBuster(src) {
+    return /([?&])v=\d+/.test(src)
+      ? src.replace(/([?&])v=\d+/, `$1v=${Date.now()}`)
+      : `${src}${src.includes("?") ? "&" : "?"}retry=${Date.now()}`;
+  }
+
+  // Try a Storage URL; on failure retry twice, one second apart, with a cache-buster.
+  function loadRemotePhoto(url, attempt = 0) {
+    return new Promise(resolve => {
+      const startedAt = performance.now();
+      const candidate = attempt === 0 ? url : withCacheBuster(url);
+      const img = new Image();
+      img.decoding = "async";
+      img.onload = () => {
+        console.info("[auction-timing] photo loaded", {
+          photoMs: performance.now() - startedAt,
+          attempt,
+          url: candidate,
+        });
+        resolve(candidate);
+      };
+      img.onerror = () => {
+        if (attempt >= 2) { resolve(""); return; }
+        setTimeout(() => resolve(loadRemotePhoto(url, attempt + 1)), 1000);
+      };
+      img.src = candidate;
+    });
+  }
+
+  // Blur the inline preview in while the real photo loads.
+  function showStagePreview(src, token) {
+    if (!vPhoto || token !== stagePhotoToken) return;
+    if (vPhoto.getAttribute("src") !== src) vPhoto.src = src;
+    vPhoto.classList.add("is-preview");
+    vPhoto.classList.remove("is-fading");
     vPhoto.classList.remove("hidden");
     vPhotoPlaceholder?.classList.add("hidden");
   }
 
-  // Reveal the stage photo only once it has actually loaded.
-  vPhoto?.addEventListener("load", () => {
-    if (!vPhoto.getAttribute("src")) return;
-    vPhoto.classList.remove("hidden");
-    vPhotoPlaceholder?.classList.add("hidden");
-  });
-
-  vPhoto?.addEventListener("error", () => {
-    const failedId = vPhoto.dataset.playerId;
-    if (failedId && String(currentLiveState?.stagePlayerId) !== failedId) return;
-    const src = String(vPhoto.getAttribute("src") || "");
-    // Retry a Storage photo once (fresh cache-buster), then keep the placeholder.
-    if (failedId && isRemotePhotoSrc(src) && vPhoto.dataset.photoRetried !== "1") {
-      vPhoto.dataset.photoRetried = "1";
-      vPhoto.src = /([?&])v=\d+/.test(src)
-        ? src.replace(/([?&])v=\d+/, `$1v=${Date.now()}`)
-        : `${src}${src.includes("?") ? "&" : "?"}retry=${Date.now()}`;
+  // Swap in the loaded photo with a short fade.
+  async function revealStagePhoto(src, token, decoded = false) {
+    if (!vPhoto || token !== stagePhotoToken) return;
+    if (!decoded) {
+      const reveal = () => requestAnimationFrame(() => revealStagePhoto(src,token,true));
+      if (await decodedStagePhoto(src,reveal)) reveal();
       return;
     }
-    if (failedId) photoCache.set(failedId, null);
-    // Remember the failed Storage URL so it is never retried in a loop.
-    const currentPhotoUrl = currentLiveState?.player?.photoUrl;
-    if (isRemotePhotoSrc(currentPhotoUrl)) failedPhotoUrls.add(String(currentPhotoUrl));
-    showPhotoPlaceholder(currentLiveState?.player);
-  });
+    vPhoto.classList.remove("is-preview");
+    vPhoto.classList.remove("hidden");
+    vPhotoPlaceholder?.classList.add("hidden");
+    if (vPhoto.getAttribute("src") !== src) {
+      vPhoto.classList.add("is-fading");
+      vPhoto.src = src;
+    }
+    const settle = () => {
+      if (!vPhoto || vPhoto.getAttribute("src") !== src) return;
+      requestAnimationFrame(() => vPhoto.classList.remove("is-fading"));
+    };
+    if (vPhoto.complete && vPhoto.naturalWidth > 0) settle();
+    else vPhoto.addEventListener("load", settle, { once: true });
+  }
 
-  function wait(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
+  // Show the stage photo straight from the published live state: the Storage URL,
+  // the inline preview (blurred) while it loads, placeholder only as a last resort.
+  function showPlayerPhoto(playerId, player) {
+    if (!vPhoto) return;
+    const key = String(playerId);
+    const token = ++stagePhotoToken;
+    vPhoto.dataset.playerId = key;
+
+    const url = player && isRemotePhotoSrc(player.photoUrl) ? String(player.photoUrl) : "";
+    const preview = player && typeof player.preview === "string" && player.preview
+      ? player.preview : "";
+    const cached = photoCache.get(key) || "";
+
+    if (!url) {
+      if (preview) showStagePreview(preview, token);
+      else if (cached) revealStagePhoto(cached, token);
+      else showPhotoPlaceholder(player);
+      if (!cached) schedulePhotoFallback(key);
+      return;
+    }
+
+    if (failedPhotoUrls.has(url)) { showPhotoPlaceholder(player); return; }
+    if (vPhoto.getAttribute("src") !== url) {
+      if (preview) showStagePreview(preview, token);
+      else showPhotoPlaceholder(player);
+    }
+
+    loadRemotePhoto(url).then(finalUrl => {
+      if (token !== stagePhotoToken) return;
+      if (!finalUrl) {
+        // Keep the placeholder only once every retry has failed.
+        failedPhotoUrls.add(url);
+        showPhotoPlaceholder(player);
+        return;
+      }
+      preloadedPhotoUrls.add(finalUrl);
+      if (vPhoto.getAttribute("src") === finalUrl) {
+        vPhoto.classList.remove("is-preview");
+        vPhoto.classList.remove("hidden");
+        vPhotoPlaceholder?.classList.add("hidden");
+        return;
+      }
+      revealStagePhoto(finalUrl, token);
+    });
+  }
+
+  // Last-resort fallback: 10s after a player appears with no Storage URL, fetch the
+  // photo from app_state ONCE (10s timeout, no repeated retries).
+  function schedulePhotoFallback(playerId) {
+    if (playerId == null) return;
+    const key = String(playerId);
+    if (photoFallbackTimers.has(key)) return;
+    const timer = setTimeout(() => {
+      photoFallbackTimers.delete(key);
+      const state = currentLiveState;
+      if (!state || String(state.stagePlayerId) !== key) return;
+      if (isRemotePhotoSrc(state.player?.photoUrl)) return;
+      if (photoCache.has(key)) return;
+      requestPlayerPhoto(key);
+    }, 10000);
+    photoFallbackTimers.set(key, timer);
   }
 
   function withTimeout(promise, ms, message) {
@@ -4961,6 +5686,7 @@ function initViewerStage() {
     return players;
   }
 
+  // Single app_state fetch as a last-resort fallback (10s timeout, no repeated retries).
   function requestPlayerPhoto(playerId) {
     if (playerId == null) return Promise.resolve(null);
     const key = String(playerId);
@@ -4969,26 +5695,20 @@ function initViewerStage() {
     const generation = photoRequestGeneration;
     let request;
     request = (async () => {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          const players = await fetchPlayersForPhoto();
-          const player = players.find(item => String(item.id) === key);
-          if (player?.photo) {
-            if (generation === photoRequestGeneration) photoCache.set(key, player.photo);
-            if (String(currentLiveState?.stagePlayerId) === key) {
-              showPlayerPhoto(key, currentLiveState.player);
-            }
-            return player.photo;
+      try {
+        const players = await fetchPlayersForPhoto();
+        const player = players.find(item => String(item.id) === key);
+        if (player?.photo) {
+          if (generation === photoRequestGeneration) photoCache.set(key, player.photo);
+          if (String(currentLiveState?.stagePlayerId) === key) {
+            showPlayerPhoto(key, currentLiveState.player);
           }
-          if (!player) throw new Error("Player photo record was not found.");
-        } catch (error) {
-          if (attempt === 2) {
-            console.warn(`Could not load the photo for player ${key}.`, error);
-          }
+          return player.photo;
         }
-        if (attempt < 2) await wait(2000);
+        if (!player) throw new Error("Player photo record was not found.");
+      } catch (error) {
+        console.warn(`Could not load the photo for player ${key}.`, error);
       }
-      if (generation === photoRequestGeneration) photoCache.set(key, null);
       return null;
     })().finally(() => {
       if (photoRequests.get(key) === request) photoRequests.delete(key);
@@ -5076,14 +5796,14 @@ function initViewerStage() {
         }
         vSquadTeam.value = viewerSelectedTeamId;
       }
-      const renderKey = `squads|${state.rev ?? ""}|${viewerSelectedTeamId}`;
+      const squadEntry = state.squads[viewerSelectedTeamId];
+      const renderKey = `squads|${JSON.stringify(squadEntry || null)}|${viewerSelectedTeamId}`;
       if (!force && renderKey === lastRenderedSquadKey && squadBody && squadBody.children.length > 0) {
         return;
       }
       lastRenderedSquadKey = renderKey;
       lastRenderedViewerTeamId = viewerSelectedTeamId;
 
-      const squadEntry = state.squads[viewerSelectedTeamId];
       if (!squadEntry || typeof squadEntry !== "object") {
         if (squadBody) squadBody.innerHTML = `<tr><td colspan="4" class="squad-empty">No squad yet</td></tr>`;
         if (squadPurse) squadPurse.textContent = "";
@@ -5114,14 +5834,10 @@ function initViewerStage() {
         });
       }
       prevViewerSquadRowIds.set(viewerSelectedTeamId, new Set(rows.map(row => String(row.id))));
-      if (squadBody) {
-        squadBody.innerHTML = rows.length
-          ? rows.map((row, index) => renderSquadTableRowHtml(row, index, newRowIds.has(String(row.id)))).join("")
-          : `<tr><td colspan="4" class="squad-empty">No squad yet</td></tr>`;
-      }
-      if (squadPurse) squadPurse.textContent = `Remaining Points: ${fmtPoints(squadEntry.remaining || 0)}`;
+      drawStageSquad(squadBody,viewerSelectedTeamId,rows);
+      rollStageLabel(squadPurse,`Remaining Points: ${fmtPoints(squadEntry.remaining || 0)}`);
       const countVal = Number.isFinite(Number(squadEntry.count)) ? Number(squadEntry.count) : rows.length;
-      if (squadCount) squadCount.textContent = `Players: ${countVal}`;
+      rollStageLabel(squadCount,`Players: ${countVal}`);
       return;
     }
 
@@ -5142,27 +5858,38 @@ function initViewerStage() {
     renderSquadFromStatus(currentLiveState, true);
   };
 
+  let renderedPhotoUrl, renderedPreview;
   function renderPlayerFromStatus(state) {
+    const changed = prepareStageLayer(state.stagePlayerId);
     const player = state.player && String(state.player.id) === String(state.stagePlayerId)
       ? state.player : null;
     if (!player) {
+      if (changed) stagePhotoToken++;
+      delete vName.dataset.signature;
+      renderedPhotoUrl = renderedPreview = undefined;
       vName.textContent = "Loading player...";
       vDetails.innerHTML = "";
       showPhotoPlaceholder(null);
       fetchMissingPlayerOnce(state.stagePlayerId);
     } else {
-      vName.textContent = player.name || "Loading player...";
-      vDetails.innerHTML = `
-        <span class="badge">${esc(player.role || "Player")}</span>
-        <span class="stage-price">Base: ${fmtPoints(player.basePrice)}</span>`;
-      showPlayerPhoto(state.stagePlayerId, player);
-      // The app_state photo fetch is only a fallback for players not yet migrated to Storage.
-      if (!isRemotePhotoSrc(player.photoUrl) && !photoCache.has(String(state.stagePlayerId))) {
-        requestPlayerPhoto(state.stagePlayerId);
+      const signature = JSON.stringify([player.id,player.name,player.role,player.basePrice]);
+      if (changed || vName.dataset.signature !== signature) {
+        vName.dataset.signature = signature;
+        vName.textContent = player.name || "Loading player...";
+        vDetails.innerHTML = `
+          <span class="badge">${esc(player.role || "Player")}</span>
+          <span class="stage-price">Base: ${fmtPoints(player.basePrice)}</span>`;
+        enterStageLabels();
+      }
+      if (changed || vPhoto.dataset.playerId !== String(player.id) ||
+          renderedPhotoUrl !== player.photoUrl || renderedPreview !== player.preview) {
+        renderedPhotoUrl = player.photoUrl;
+        renderedPreview = player.preview;
+        showPlayerPhoto(state.stagePlayerId, player);
       }
     }
     const counts = state.counts || {};
-    vCounter.textContent = `${Number(counts.sold) || 0} sold · ${Number(counts.left) || 0} left · ${Number(counts.unsold) || 0} unsold`;
+    rollStageLabel(vCounter,`${Number(counts.sold) || 0} sold · ${Number(counts.left) || 0} left · ${Number(counts.unsold) || 0} unsold`);
   }
 
   function showStageEvent(state) {
@@ -5205,16 +5932,11 @@ function initViewerStage() {
     if (viewerExited) vRejoin?.classList.remove("hidden");
     else vRejoin?.classList.add("hidden");
 
-    // Storage photos are served straight from the published URLs and preloaded here.
-    // Only un-migrated players (no Storage URL) fall back to the app_state photo fetch.
-    preloadPhoto(state.nextPhotoUrl);
+    // Storage photos are served straight from the published URLs and preloaded here
+    // (the next two players too). No app_state fetch on the viewer path.
     preloadPhoto(state.player?.photoUrl);
-    if (state.nextPlayerId != null && !isRemotePhotoSrc(state.nextPhotoUrl)) {
-      requestPlayerPhoto(state.nextPlayerId);
-    }
-    if (state.stagePlayerId != null && !isRemotePhotoSrc(state.player?.photoUrl)) {
-      requestPlayerPhoto(state.stagePlayerId);
-    }
+    (Array.isArray(state.next) ? state.next : []).forEach(item => preloadPhoto(item?.photoUrl));
+    preloadPhoto(state.nextPhotoUrl);
     if (!inStage) return;
 
     showStageEvent(state);
@@ -5227,6 +5949,7 @@ function initViewerStage() {
     if (playerId != null) renderPlayerFromStatus(state);
   }
 
+  let renderFrame = 0;
   function acceptLiveState(state, metadata = currentLiveMetadata) {
     currentLiveMetadata = metadata || currentLiveMetadata;
     processLiveAuctionEvents(state);
@@ -5239,8 +5962,11 @@ function initViewerStage() {
         state.lastEvent.ts && state.lastEvent.ts !== lastResetEventTs) {
       lastResetEventTs = state.lastEvent.ts;
       photoRequestGeneration++;
+      stagePhotoToken++;
       photoCache.clear();
       photoRequests.clear();
+      photoFallbackTimers.forEach(timer => clearTimeout(timer));
+      photoFallbackTimers.clear();
       missingPlayerFetches.clear();
       preloadedPhotoUrls.clear();
       failedPhotoUrls.clear();
@@ -5257,10 +5983,21 @@ function initViewerStage() {
       firstState = false;
     }
     currentLiveState = state;
-    renderCurrentState();
+    if (!renderFrame) renderFrame = requestAnimationFrame(() => {
+      renderFrame = 0;
+      renderCurrentState();
+    });
   }
   liveAuctionStatusListeners.add(acceptLiveState);
+  // Health checks every 2s: keep the sync chip and the "connection lost" notice current.
+  setInterval(() => {
+    if (document.visibilityState === "hidden") return;
+    updateSyncStatus(currentLiveMetadata);
+    updateConnectionLost();
+  }, 2000);
+  vConnRefresh?.addEventListener("click", () => location.reload());
   acceptLiveState(liveAuctionRowReadable ? liveAuctionRow : null, currentLiveMetadata);
+  updateConnectionLost();
 }
 
 function refreshAuctionLiveUI() {
@@ -5291,6 +6028,7 @@ function refreshAuctionLiveUI() {
 }
 
 startAuctionBtn?.addEventListener("click", () => {
+  markLiveAuctionAction();
   resetAuctionAssignments();
   db.auction.live = true;
   db.auction.liveAt = Date.now();
@@ -5298,34 +6036,88 @@ startAuctionBtn?.addEventListener("click", () => {
   stageCurrent = null;
   celebrating = false;
   updateUndoSaleButton();
-  saveDB(db);
   publishLiveAuctionState({ resetRevision: true });
+  // Tell viewers at once with the small live_auction row, then persist the big
+  // app_state in the background and publish the full stage state.
+  writeLiveAuctionStatusRow({
+    live: true,
+    ended: false,
+    stagePlayerId: null,
+    startedAt: db.auction.liveAt,
+    counts: liveCountsSnapshot(),
+  }).catch(error => console.error("Could not tell viewers the auction started.", error));
+  scheduleBackgroundAuctionSave("auction-start", () => saveDB(db));
   refreshAuctionLiveUI();
   // Full-screen player draw appears after a short delay
   setTimeout(() => { if (db.auction.live) openAuctionStage(); }, 4000);
 });
 resetAuctionBtn?.addEventListener("click", () => {
   if (!confirm("Reset the auction and return auction-bought players to the pool?")) return;
+  markLiveAuctionAction();
   resetAuctionAssignments();
   db.auction.live = false;
   db.auction.liveAt = null;
   stageQueue = [];
   stageCurrent = null;
   celebrating = false;
-  saveDB(db);
-  publishLiveAuctionState();
   closeAuctionStage();
   updateUndoSaleButton();
+  publishLiveAuctionState();
+  // Fast path: leave the stage at once, tell viewers with the small row, save later.
+  writeLiveAuctionStatusRow({
+    live: false,
+    ended: false,
+    stagePlayerId: null,
+    counts: liveCountsSnapshot(),
+  }).catch(error => {
+    console.error("Could not tell viewers the auction was reset.", error);
+    showToast("Could not reach viewers. Check the connection and retry.");
+  });
+  scheduleBackgroundAuctionSave("auction-reset", () => saveDB(db));
   refreshAuctionLiveUI();
 });
-endAuctionBtn?.addEventListener("click", () => {
+
+// End Auction — instant fast path: leave the stage and tell viewers first, persist later.
+function endLiveAuction() {
+  markLiveAuctionAction();
+  // (a) React immediately; nothing here is awaited.
+  if (endAuctionBtn) {
+    endAuctionBtn.disabled = true;
+    if (endAuctionBtn.dataset.idleLabel == null) endAuctionBtn.dataset.idleLabel = endAuctionBtn.textContent;
+    endAuctionBtn.textContent = "Ending...";
+  }
+  if (aoCloseBtn) aoCloseBtn.disabled = true;
+
   db.auction.live = false;
   db.auction.lastEvent = { type: "ended", ts: Date.now() };
-  saveDB(db);
-  publishLiveAuctionState({ ended: true });
   closeAuctionStage();
-  refreshAuctionLiveUI();
-});
+  publishLiveAuctionState({ ended: true });
+
+  // (b) Write ONLY the small live_auction row (no squads, no photos), with retries.
+  writeLiveAuctionStatusRow({
+    live: false,
+    ended: true,
+    stagePlayerId: null,
+    counts: liveCountsSnapshot(),
+  }).then(() => {
+    clearLiveEndWarning();
+    showToast("Auction ended");
+  }).catch(error => {
+    console.error("Could not tell viewers the auction ended.", error);
+    showLiveEndWarning();
+  }).finally(() => {
+    if (endAuctionBtn) {
+      endAuctionBtn.disabled = false;
+      endAuctionBtn.textContent = endAuctionBtn.dataset.idleLabel || "■ End Auction";
+      delete endAuctionBtn.dataset.idleLabel;
+    }
+    if (aoCloseBtn) aoCloseBtn.disabled = false;
+  });
+
+  // (c) Persist to app_state afterwards, off the click path, once per click.
+  scheduleBackgroundAuctionSave("auction-end", () => saveDB(db));
+}
+endAuctionBtn?.addEventListener("click", () => endLiveAuction());
 
 /* ---------- Matches / Scorecards ---------- */
 function squadForTeam(teamName) {
@@ -8840,9 +9632,13 @@ function initTeamsLiveSquadSync() {
 
     const rev = Number.isFinite(Number(status.rev)) ? Number(status.rev) : 0;
     const ts = Number(status.ts) || 0;
+    const isEnded = status.ended === true || status.live === false;
     const isNewAuction = status.live === true && ts > lastAppliedLiveTs && status.lastEvent?.type === "reset";
-    if (lastAppliedLiveRev >= 0 && rev <= lastAppliedLiveRev && !isNewAuction) return;
-    lastAppliedLiveRev = rev;
+    // Never drop an ended row on a rev tie — accept it whenever its ts is not older, so
+    // the live squad UI is torn down as soon as the auction ends.
+    const newer = rev > lastAppliedLiveRev || ts > lastAppliedLiveTs || (isEnded && ts >= lastAppliedLiveTs);
+    if (lastAppliedLiveRev >= 0 && !newer && !isNewAuction) return;
+    lastAppliedLiveRev = Math.max(lastAppliedLiveRev, rev);
     lastAppliedLiveTs = Math.max(lastAppliedLiveTs, ts);
 
     const liveNow = isAuctionLive();

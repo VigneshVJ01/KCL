@@ -872,6 +872,16 @@ img:not(.player-photo-lightbox-image) { cursor: zoom-in; }
   box-shadow: 0 0 0 12px rgba(245,197,66,.25), 0 0 52px rgba(245,197,66,.38),
     0 12px 30px rgba(0,0,0,.4);
 }
+/* Stage photo swap: the tiny inline preview shows blurred, then the real photo
+   fades in as soon as it is loaded. */
+.auction-stage .player-photo {
+  transition: opacity .3s ease, filter .3s ease, transform .3s ease;
+}
+.auction-stage .player-photo.is-preview {
+  filter: blur(14px);
+  transform: scale(1.04);
+}
+.auction-stage .player-photo.is-fading { opacity: 0; }
 .auction-stage .stage-photo-placeholder {
   position: relative; display: flex; flex: 0 1 auto;
   width: auto; height: clamp(380px, 56vh, 680px); max-width: 100%; max-height: 100%;
@@ -2999,4 +3009,76 @@ tr.rank-3 td, tr.rank-4 td { background: rgba(109,63,224,.08); }
 }
 @media (prefers-reduced-motion: reduce) {
   .required-runs-main.is-changing, .required-runs-detail.is-changing { animation: none; }
+}
+
+.auction-player-stack { display:grid; min-width:0; width:100%; margin-block:auto; isolation:isolate; }
+.auction-player-layer { grid-area:1/1; min-width:0; display:flex; flex-direction:column; align-items:center; }
+.auction-outgoing { pointer-events:none; }
+.auction-player-layer .player-photo-wrap {
+  position:relative; isolation:isolate; width:min(100%,clamp(285px,42vh,510px)); height:clamp(380px,56vh,680px);
+  background:linear-gradient(120deg,#182338,#334461,#182338); border-radius:24px;
+  box-shadow:0 0 0 8px #f5c54233,0 0 26px #f5c54245; overflow:hidden;
+}
+.auction-player-layer :is(.player-photo,.stage-photo-placeholder) {
+  position:absolute; inset:0; width:100%; height:100%; box-sizing:border-box; box-shadow:none;
+  transition:opacity 250ms ease-out;
+}
+.auction-player-layer .player-photo-wrap:has(.player-photo.hidden)::before {
+  content:""; position:absolute; inset:0; background:linear-gradient(100deg,transparent,#ffffff15,transparent);
+  animation:auction-shimmer 1.4s ease-in-out infinite;
+}
+@keyframes auction-shimmer { from {transform:translateX(-100%)} to {transform:translateX(100%)} }
+.auction-player-layer .stage-name { min-height:1.1em; }
+.squad-table tbody tr { height:46px; }
+.squad-table tbody tr.row-new { animation:auction-row 250ms ease-out,auction-green 900ms ease-out; }
+@keyframes auction-row { from {opacity:0;transform:translateY(12px)} }
+@keyframes auction-green { from {box-shadow:inset 0 0 14px #22c55e77} to {box-shadow:inset 0 0 0 transparent} }
+#live-auction-toast { overflow:hidden; transition:none; z-index:12000; }
+#live-auction-toast.is-visible { animation:auction-toast-in 260ms cubic-bezier(.2,.9,.3,1.2); }
+@keyframes auction-toast-in { from {opacity:0;transform:translate(-50%,-20px) scale(.96)} }
+.auction-toast-progress { position:absolute; inset:auto 0 0; height:2px; background:currentColor; transform-origin:left; }
+.confetti-layer .confetti-piece { animation:auction-confetti 450ms ease-in both; will-change:transform,opacity; }
+@keyframes auction-confetti { from {opacity:1;transform:translate3d(0,0,0) rotate(0)} to {opacity:0;transform:translate3d(20px,62vh,0) rotate(300deg)} }
+:is(#ao-sold,#ao-unsold,#ao-close,#ao-confirm-sold,#end-auction) { transition:transform 100ms ease-out; }
+:is(#ao-sold,#ao-unsold,#ao-close,#ao-confirm-sold,#end-auction):active { transform:scale(.97); }
+#ao-team-picker:not(.hidden) { animation:auction-panel 200ms ease-out; }
+@keyframes auction-panel { from {opacity:0;transform:translateY(12px)} }
+.ao-unsold-confirm:not(.hidden) .ao-unsold-confirm-card { animation:auction-dialog 180ms ease-out; }
+@keyframes auction-dialog { from {opacity:0;transform:scale(.96)} }
+@media (max-width:760px) {
+  .auction-player-layer .player-photo-wrap { height:min(38vh,380px); width:min(100%,28.5vh,285px); }
+}
+@media (prefers-reduced-motion:reduce) {
+  #live-auction-toast.is-visible,.confetti-layer .confetti-piece,.squad-table tbody tr.row-new,
+  #ao-team-picker:not(.hidden),.ao-unsold-confirm:not(.hidden) .ao-unsold-confirm-card { animation:auction-fade 120ms both; }
+  .auction-player-layer .player-photo-wrap::before { animation:none !important; }
+  .auction-player-layer .player-photo { transition:opacity 120ms; }
+  :is(#ao-sold,#ao-unsold,#ao-close,#ao-confirm-sold,#end-auction):active { transform:none; }
+}
+@keyframes auction-fade { from {opacity:0} to {opacity:1} }
+.auction-number,#live-auction-toast > span { display:inline-block; font-variant-numeric:tabular-nums; }
+#live-auction-toast.sold {
+  border-color:#eac56e;
+  background:linear-gradient(115deg,#103924,#175737 55%,#103924);
+  box-shadow:0 0 16px #efbd5638,0 8px 24px #0005;
+}
+#live-auction-toast > .auction-sale-announcement { display:grid; justify-items:center; gap:2px; }
+.auction-sale-badge { color:#ffdb82; font-size:.75rem; letter-spacing:.16em; }
+.auction-sale-announcement b { font-size:1.3em; }
+.auction-sale-announcement > span { font-size:.9em; }
+.auction-player-stack { position:relative; --frame-height:clamp(380px,56vh,680px); }
+.auction-player-stack::before {
+  content:""; position:absolute; inset:0 0 auto; margin:auto; pointer-events:none;
+  width:min(100%,clamp(285px,42vh,510px)); height:var(--frame-height); border-radius:24px;
+  box-shadow:0 0 0 8px #f5c54233,0 0 26px #f5c54245;
+}
+.auction-player-layer .player-photo-wrap { box-shadow:none; }
+#ao-team-picker { transition:opacity 200ms,transform 200ms,display 200ms allow-discrete; }
+#ao-team-picker.hidden { opacity:0; transform:translateY(12px); pointer-events:none; }
+@media (max-width:760px) {
+  .auction-player-stack::before { height:min(38vh,380px); width:min(100%,28.5vh,285px); top:8px; }
+}
+@media (prefers-reduced-motion:reduce) {
+  #ao-team-picker { transition:opacity 120ms,display 120ms allow-discrete; }
+  #ao-team-picker.hidden { transform:none; }
 }

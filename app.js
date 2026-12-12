@@ -56,6 +56,35 @@ function ensureDbMeta(targetDb) {
   return targetDb.meta;
 }
 
+/* Draw Slots are assigned only by the admin (Teams → Draw Slot). Remember the newest
+   authoritative slot per team so a stale device (or an old cached app.js) can never
+   blank out an assigned slot by pushing its own full local copy of app_state. */
+let knownRemoteSlots = new Map();
+
+function captureRemoteSlots(teams) {
+  if (!Array.isArray(teams)) return;
+  const next = new Map();
+  teams.forEach(team => {
+    if (!team || typeof team !== "object") return;
+    next.set(String(team.id), normalizeSlot(team.slot));
+  });
+  if (next.size) knownRemoteSlots = next;
+}
+
+// Restore a slot that would otherwise be erased by a plain (non slot) write.
+// Only called for writes that do NOT intend to change slots.
+function preserveAssignedSlots(targetDb) {
+  if (!targetDb || !Array.isArray(targetDb.teams) || !knownRemoteSlots.size) return false;
+  let changed = false;
+  targetDb.teams.forEach(team => {
+    if (!team || typeof team !== "object") return;
+    if (normalizeSlot(team.slot)) return;
+    const known = knownRemoteSlots.get(String(team.id));
+    if (known) { team.slot = known; changed = true; }
+  });
+  return changed;
+}
+
 function getPendingLocalWrite() {
   try {
     const raw = localStorage.getItem(DIRTY_DB_KEY);
@@ -177,6 +206,9 @@ function applyAuthoritativeRemoteData(data, { render = true } = {}) {
   knownRemoteClient = String(data._client || "");
   lastRemoteJSON = JSON.stringify(data);
   remoteSnapshot = db;
+  // Only trust slots from a versioned (current-build) snapshot — a row without `meta`
+  // came from an old cached build and must not be allowed to blank assigned slots.
+  if (data.meta && typeof data.meta === "object") captureRemoteSlots(data.teams);
 
   normalizeTournaments();
   normalizePlayerTeams();
@@ -389,6 +421,11 @@ async function pushRemoteOnce({ checkStale = false, expectedVersion = null, expe
     }
   }
 
+  // A plain write (scoring, auction, notes…) never intends to change Draw Slots, so
+  // restore any slot this device is missing — otherwise a stale device would erase the
+  // admin's assignment in app_state. Deliberate slot saves use checkStale and are exempt.
+  if (!checkStale) preserveAssignedSlots(db);
+
   const payload = JSON.parse(JSON.stringify(db)); // exact snapshot of the latest state
   ensureDbMeta(payload);
   payload.meta.version = Math.max(Number(payload.meta.version) || 0, currentRemoteVer + 1);
@@ -399,6 +436,7 @@ async function pushRemoteOnce({ checkStale = false, expectedVersion = null, expe
   const { error } = await client.from("app_state").upsert({ id: 1, data: payload });
   if (error) return { ok: false, error };
 
+  captureRemoteSlots(payload.teams);
   knownRemoteVersion = payload.meta.version;
   knownRemoteTs = Number(payload._ts) || Date.now();
   knownRemoteClient = String(payload._client || CLIENT_ID);
@@ -6465,11 +6503,11 @@ function tournamentPlayerRows() {
     render(true);
     startMatchesPolling();
   }, 7000);
-  window.__onMatchesAppStateLoaded = async remoteOk => {
+  // Fixtures must always render from the NEWEST app_state (never a cached copy), so
+  // re-read it on open before the first paint — even when the boot sync reported success.
+  window.__onMatchesAppStateLoaded = async () => {
     clearTimeout(initialHydrationFallbackTimer);
-    if (!remoteOk) {
-      await refreshMatchesFromRemote({ forceRender: false });
-    }
+    await refreshMatchesFromRemote({ forceRender: false });
     matchesPageHydrated = true;
     render(true);
     startMatchesPolling();

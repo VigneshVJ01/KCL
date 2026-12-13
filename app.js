@@ -38,6 +38,10 @@ let knownRemoteTs = 0;
 let knownRemoteClient = "";
 let lastRemoteJSON = "";
 let appStateInitialReadSucceeded = false;
+let remoteLoaded = false;
+let loadError = "";
+const BACKUP_DB_KEY = DB_KEY + ":verified";
+const SAVE_BLOCKED = "Data not loaded. Saving is disabled";
 let appStateInitialSyncPromise = null;
 let liveSyncChannel = null;
 let liveSyncRetryTimer = null;
@@ -87,7 +91,7 @@ function preserveAssignedSlots(targetDb) {
 
 function getPendingLocalWrite() {
   try {
-    const raw = localStorage.getItem(DIRTY_DB_KEY);
+    const raw = localStorage.getItem(editBaseKey + ":dirty") || localStorage.getItem(DIRTY_DB_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === "object" ? parsed : null;
@@ -105,7 +109,7 @@ function hasPendingLocalWrite(role = null) {
 
 function markPendingLocalWrite(role, ts) {
   try {
-    localStorage.setItem(DIRTY_DB_KEY, JSON.stringify({
+    localStorage.setItem(editBaseKey + ":dirty", JSON.stringify({
       role: String(role || ""),
       ts: Number(ts) || Date.now(),
       client: CLIENT_ID,
@@ -114,13 +118,19 @@ function markPendingLocalWrite(role, ts) {
 }
 
 function clearPendingLocalWrite() {
-  try { localStorage.removeItem(DIRTY_DB_KEY); } catch {}
+  try {
+    localStorage.removeItem(editBaseKey + ":dirty");
+    localStorage.removeItem(editBaseKey + ":draft");
+    if (JSON.parse(localStorage.getItem(DIRTY_DB_KEY))?.role === session.role) localStorage.removeItem(DIRTY_DB_KEY);
+  } catch {}
 }
 
 function loadScript(src) {
   return new Promise((resolve, reject) => {
     const s = document.createElement("script");
-    s.src = src; s.onload = resolve; s.onerror = reject;
+    const timer = setTimeout(() => { s.remove(); reject(new Error("Supabase client script timed out")); },10000);
+    s.src = src; s.onload = () => { clearTimeout(timer); resolve(); };
+    s.onerror = () => { clearTimeout(timer); reject(new Error("Could not load Supabase client script")); };
     document.head.appendChild(s);
   });
 }
@@ -133,7 +143,8 @@ function getSupabaseClient() {
     supabaseClientPromise = (async () => {
       if (!window.supabase) await loadScript("https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2");
       if (!window.supabase) throw new Error("Supabase library did not load.");
-      return window.supabase.createClient(c.url, c.anonKey);
+      return window.supabase.createClient(c.url, c.anonKey, {global:{fetch:(input,init) =>
+        fetch(input,{...init,cache:"no-store"})}});
     })().then(client => {
       sbClient = client;
       return client;
@@ -417,18 +428,25 @@ function fmtPoints(n) {
 
 function applyAuthoritativeRemoteData(data, { render = true } = {}) {
   if (!data || typeof data !== "object") return false;
+  const previousRolePlayers = structuredClone(Array.isArray(db.players) ? db.players : []);
   const preserveOwnerNotes = session?.role === "owner" && hasPendingLocalWrite("owner");
   const ownerId = session?.email || session?.name || "";
   const preservedOwnerNotes = preserveOwnerNotes
     ? (Array.isArray(db.notes) ? db.notes : []).filter(n => n && n.owner === ownerId)
     : [];
 
-  const tomb = new Set(mergeTombstones(db.deletedMatches, data.deletedMatches));
+  const changed = key => JSON.stringify(db[key]) !== JSON.stringify(data[key] ?? defaultDB[key]);
+  const rosterChanged = changed("players") || changed("teams");
+  const matchesChanged = changed("matches") || rosterChanged || changed("tournaments");
+  const notesChanged = changed("notes");
+  const linksChanged = changed("links");
+  db.deletedMatches = data.deletedMatches || [];
+  for (const key of Object.keys(defaultDB)) {
+    if (!(key in data) && !(key === "notes" && preserveOwnerNotes)) db[key] = structuredClone(defaultDB[key]);
+  }
   Object.keys(data).forEach(k => {
     if (k === "_ts" || k === "_client") return; // write metadata — handled below
-    if (k === "matches") db.matches = mergeMatches(db.matches, data.matches, tomb);
-    else if (k === "deletedMatches") db.deletedMatches = [...tomb];
-    else if (k === "notes" && preserveOwnerNotes) {
+    if (k === "notes" && preserveOwnerNotes) {
       const remoteOthers = (Array.isArray(data.notes) ? data.notes : []).filter(n => n && n.owner !== ownerId);
       db.notes = [...remoteOthers, ...preservedOwnerNotes];
     } else if (k in db) db[k] = data[k];
@@ -444,6 +462,7 @@ function applyAuthoritativeRemoteData(data, { render = true } = {}) {
   if (data._ts) db._ts = Number(data._ts) || db._ts || 0;
   knownRemoteVersion = Number(data.meta?.version) || 0;
   knownRemoteTs = Number(data._ts) || 0;
+  appliedDataRev = knownRemoteTs;
   knownRemoteClient = String(data._client || "");
   lastRemoteJSON = JSON.stringify(data);
   remoteSnapshot = db;
@@ -452,116 +471,174 @@ function applyAuthoritativeRemoteData(data, { render = true } = {}) {
   if (data.meta && typeof data.meta === "object") captureRemoteSlots(data.teams);
 
   normalizeTournaments();
+  reportRoleConflicts(previousRolePlayers);
   normalizePlayerTeams();
+  editBase = structuredClone(db);
   try { localStorage.setItem(DB_KEY, JSON.stringify(db)); } catch {}
   if (render) {
-    renderList("teams", teamItem);
-    renderList("players", playerItem);
-    renderMyTeamSection(getOwnerTeam());
-    refreshMountedThumbnailsFromDB();
+    if (rosterChanged) {
+      renderList("teams", teamItem);
+      renderList("players", playerItem);
+      renderMyTeamSection(getOwnerTeam());
+      refreshMountedThumbnailsFromDB();
+    }
+    if (notesChanged) renderList("notes",noteItem,n => n.owner === (session.email || session.name));
+    if (linksChanged) renderList("links",linkItem);
     const playersForm = document.getElementById("players-form");
     if (!playersForm || playersForm.classList.contains("hidden")) refreshPlayerRoleSelects(null);
     observeMatchCelebrations(db.matches);
     updateRequiredRunsTracker();
-    window.__renderMatch?.();
-    window.__renderMatches?.();
-    window.__renderStandings?.();
+    if (matchesChanged) {
+      window.__renderMatch?.();
+      window.__renderMatches?.();
+      window.__renderStandings?.();
+    }
     window.__renderTournamentCards?.();
     window.__renderRegistrationSettings?.();
     window.__renderLiveAuctionSquad?.();
+    renderOwnerDetails();
   }
   return true;
 }
 
-async function fetchLatestAppStateFromSupabase(timeoutMs = 8000) {
-  const client = sbClient || await getSupabaseClient();
-  if (!client) return { ok: false, data: null, reason: "Supabase is unavailable. Check the connection and retry." };
+async function fetchLatestAppStateFromSupabase(timeoutMs = 10000) {
+  const abort = new AbortController();
   let timer;
-  const req = client.from("app_state").select("data").eq("id", 1).maybeSingle();
+  const req = (async () => {
+    const client = sbClient || await getSupabaseClient();
+    if (!client) throw new Error("Supabase client unavailable");
+    const res = await client.from("app_state").select("data").eq("id",1).abortSignal(abort.signal).maybeSingle();
+    if (res.error) throw new Error([res.status,res.error.code,res.error.message].filter(Boolean).join(" · "));
+    if (!res.data?.data || !usableSnapshot(res.data.data)) throw new Error("app_state row 1 is missing, invalid or empty");
+    return {ok:true,data:res.data.data};
+  })();
   const res = await Promise.race([
     req,
     new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error("Timed out loading latest app_state.")), timeoutMs);
+      timer = setTimeout(() => {
+        reject(new Error("Timed out loading latest app_state after " + timeoutMs + " ms"));
+        abort.abort();
+      }, timeoutMs);
     }),
   ]).finally(() => clearTimeout(timer));
-  if (res.error) throw res.error;
-  return { ok: true, data: res.data?.data || null };
+  return res;
 }
 
-async function initRemoteDB() {
-  let client = null;
-  try {
-    client = await getSupabaseClient();
-    if (!client) return false; // not configured → localStorage only
-    const { data, error } = await client
-      .from("app_state").select("data").eq("id", 1).maybeSingle();
-    if (error) throw error;
-    appStateInitialReadSucceeded = true;
-    if (data && data.data) {
-      const remoteData = data.data;
-      const remoteVer = Number(remoteData.meta?.version) || 0;
-      const localVer = Number(db.meta?.version) || 0;
-      const pendingAdminWrite = session?.role === "admin" && hasPendingLocalWrite("admin");
+function usableSnapshot(data) {
+  return data && typeof data === "object" && !Array.isArray(data) &&
+    ["players","teams","matches","tournaments","notes","links"].every(key => data[key] == null || Array.isArray(data[key])) &&
+    (!isEmptyDB(data) || data.matches?.length > 0);
+}
 
-      if (isEmptyDB(remoteData) && !isEmptyDB(db) && session?.role === "admin") {
-        // Remote got wiped (e.g. empty seed from a fresh device) but admin
-        // browser still has data → restore remote from local.
-        ensureDbMeta(db);
-        const { error: restoreErr } = await client.from("app_state").upsert({ id: 1, data: db });
-        if (!restoreErr) {
-          knownRemoteVersion = Number(db.meta?.version) || 0;
-          knownRemoteTs = Number(db._ts) || 0;
-          knownRemoteClient = String(db._client || CLIENT_ID);
-          clearPendingLocalWrite();
-        }
-        remoteSnapshot = db;
-      } else if (pendingAdminWrite && remoteData._ts && (db._ts || 0) > remoteData._ts &&
-          remoteVer <= localVer && !isEmptyDB(db)) {
-        // Remote is older than admin's unsynced local save → local wins.
-        ensureDbMeta(db);
-        const { error: pushErr } = await client.from("app_state").upsert({ id: 1, data: db });
-        if (!pushErr) {
-          knownRemoteVersion = Number(db.meta?.version) || 0;
-          knownRemoteTs = Number(db._ts) || 0;
-          knownRemoteClient = String(db._client || CLIENT_ID);
-          clearPendingLocalWrite();
-        }
-        remoteSnapshot = db;
-      } else {
-        const beforeMatchesLen = (db.matches || []).length;
-        applyAuthoritativeRemoteData(remoteData, { render: false });
-        // Heal remote if admin had matches remote was missing
-        if (session?.role === "admin" && beforeMatchesLen > (remoteData.matches || []).length &&
-            (db.matches || []).length !== (remoteData.matches || []).length) {
-          client.from("app_state").upsert({ id: 1, data: db }).then(() => {});
-        }
-      }
-    } else if (!isEmptyDB(db) && session?.role === "admin") {
-      // No remote row yet — seed it from admin only.
-      ensureDbMeta(db);
-      const { error: seedErr } = await client.from("app_state").upsert({ id: 1, data: db });
-      if (!seedErr) {
-        knownRemoteVersion = Number(db.meta?.version) || 0;
-        knownRemoteTs = Number(db._ts) || 0;
-        knownRemoteClient = String(db._client || CLIENT_ID);
-        clearPendingLocalWrite();
-      }
-      remoteSnapshot = db;
-    }
-    if (document.getElementById("tournaments-list") ||
-        document.getElementById("registrations-section")) {
-      try {
-        await reconcileTournamentRegistrationState(client);
-      } catch (error) {
-        console.warn("Could not reconcile tournament registration state.", error);
-      }
-    }
-    try { localStorage.setItem(DB_KEY, JSON.stringify(db)); } catch {}
-    return true;
-  } catch (e) {
-    console.warn("Supabase unavailable — using local storage only.", e);
-    return false;
+let stateReadInFlight;
+let appliedDataRev = 0;
+let saveGeneration = 0;
+let readFailed = false;
+let saveStatus = "";
+
+const editControls = '[id^="add-"],[data-edit],[data-action="edit"],[data-action="delete"],[data-fx-add],[data-tournament-action],[data-registration-action],#approve-all-registrations,#recover-approved-players,#registration-open-toggle,#move-player-photos,#start-auction,#end-auction,#reset-auction,#ao-sold,#ao-unsold,#ao-confirm-sold,#ao-close,#ao-undo-sale,form button[type="submit"]';
+let dataLockObserver;
+function setDataControlsLocked(locked) {
+  dataLockObserver?.disconnect();
+  if (!locked) {
+    document.querySelectorAll("[data-load-disabled]").forEach(el => {
+      el.disabled = false;
+      delete el.dataset.loadDisabled;
+    });
+    return;
   }
+  function lock() {
+    document.querySelectorAll(editControls).forEach(el => {
+      if (!el.disabled) { el.dataset.loadDisabled = ""; el.disabled = true; }
+    });
+  }
+  lock();
+  dataLockObserver ??= new MutationObserver(lock);
+  dataLockObserver.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:["disabled"]});
+}
+
+function blockUnloadedSave() {
+  saveStatus = SAVE_BLOCKED;
+  showDataStatus();
+  return {ok:false,reason:SAVE_BLOCKED};
+}
+
+function showDataStatus() {
+  const footer = document.querySelector("footer") || document.body;
+  let panel = document.getElementById("shared-data-status");
+  if (!panel) {
+    panel = document.createElement("div");
+    panel.id = "shared-data-status";
+    const label = document.createElement("small");
+    label.setAttribute("role","status");
+    const refresh = document.createElement("button");
+    refresh.type = "button";
+    refresh.className = "btn";
+    refresh.onclick = () => initRemoteDB();
+    const save = document.createElement("button");
+    save.type = "button";
+    save.onclick = () => enqueueRemotePush();
+    panel.append(label,refresh,save);
+    footer.append(panel);
+  }
+  const [label,refresh,save] = panel.children;
+  const ts = knownRemoteTs || db._ts;
+  const time = ts ? new Date(ts).toLocaleString() : "unknown";
+  label.textContent = readFailed ? (usableSnapshot(db) ? "Offline copy from " + time : "Data unavailable") + ". " + loadError + " · " : remoteLoaded ? "Updated " + time + " · " : "Loading latest data... ";
+  if (!readFailed && !remoteLoaded) label.append(document.createElement("progress"));
+  refresh.textContent = readFailed ? "Retry" : "Refresh data";
+  save.hidden = !saveStatus;
+  save.textContent = saveStatus;
+  save.disabled = saveStatus !== "Not saved. Retry";
+  save.style.color = saveStatus === SAVE_BLOCKED || !save.disabled ? "#b91c1c" : "";
+}
+
+function initRemoteDB() {
+  if (stateReadInFlight) return stateReadInFlight;
+  stateReadInFlight = (async () => {
+    try {
+      let result;
+      readFailed = false;
+      showDataStatus();
+      for (const wait of [0,1000,2000,4000]) {
+        if (wait) await new Promise(resolve => setTimeout(resolve,wait));
+        try { result = await fetchLatestAppStateFromSupabase(); break; }
+        catch (error) { if (wait === 4000) throw error; }
+      }
+      const first = !remoteLoaded;
+      if (first) {
+        const pending = hasPendingLocalWrite(session.role);
+        const draft = pending && !recoverLegacyDraft ? replayDataChanges(editBase,db,result.data) : null;
+        applyAuthoritativeRemoteData(result.data,{render:false});
+        if (draft) Object.assign(db,draft);
+        appStateSnapshotLoading = tournamentRegistrationStateLoading = false;
+        paintUI();
+      } else applyRemoteData(result.data,"fetch");
+      try { localStorage.setItem(BACKUP_DB_KEY,JSON.stringify(result.data)); } catch {}
+      remoteLoaded = true;
+      appStateInitialReadSucceeded = true;
+      if (saveStatus === SAVE_BLOCKED) saveStatus = "";
+      setDataControlsLocked(false);
+      window.__renderRegistrationSettings?.();
+      window.__renderRegistrationRows?.();
+      if (loadError) window.__retryRegistrationRead?.();
+      loadError = "";
+      readFailed = false;
+      return true;
+    } catch (error) {
+      remoteLoaded = false;
+      loadError = error.message || String(error);
+      saveStatus = SAVE_BLOCKED;
+      setDataControlsLocked(true);
+      readFailed = true;
+      console.warn("Could not refresh shared data",error);
+      return false;
+    } finally {
+      showDataStatus();
+      stateReadInFlight = null;
+    }
+  })();
+  return stateReadInFlight;
 }
 
 /* ---------- Session / roles ---------- */
@@ -600,14 +677,13 @@ const defaultDB = {
 };
 
 function loadDB() {
-  try {
-    const raw = localStorage.getItem(DB_KEY);
-    if (!raw) return structuredClone(defaultDB);
-    const parsed = JSON.parse(raw);
-    return { ...structuredClone(defaultDB), ...parsed };
-  } catch {
-    return structuredClone(defaultDB);
+  for (const key of [DB_KEY,BACKUP_DB_KEY]) {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(key));
+      if (usableSnapshot(parsed)) return {...structuredClone(defaultDB),...parsed};
+    } catch {}
   }
+  return structuredClone(defaultDB);
 }
 
 /* Stable per-device id so a device can recognise (and ignore) the realtime echo
@@ -627,63 +703,117 @@ let activeRemoteWrites = 0;
 let remoteWriteQueue = Promise.resolve();
 let debouncedSaveWaiters = [];
 
-async function pushRemoteOnce({ checkStale = false, expectedVersion = null, expectedTs = 0 } = {}) {
-  let client = null;
-  try {
-    client = sbClient || await getSupabaseClient();
-  } catch (error) {
-    return { ok: false, error };
+// Three-way merge: unchanged fields come from Supabase. For lists of records,
+// keep unrelated additions and edits and replay only locally edited IDs.
+function replayDataChanges(base, local, remote) {
+  if (JSON.stringify(base) === JSON.stringify(local)) return remote;
+  if (Array.isArray(local) && Array.isArray(base) && Array.isArray(remote) &&
+      [...base,...local,...remote].every(row => row && row.id != null)) {
+    const byId = rows => new Map(rows.map(row => [String(row.id),row]));
+    const before = byId(base), after = byId(local), latest = byId(remote);
+    const merged = [];
+    for (const [id,row] of latest) {
+      if (before.has(id) && !after.has(id)) continue;
+      const value = after.has(id) ? replayDataChanges(before.get(id),after.get(id),row) : row;
+      if (value !== undefined) merged.push(value);
+    }
+    for (const [id,row] of after) {
+      if (!latest.has(id) && JSON.stringify(row) !== JSON.stringify(before.get(id))) merged.push(row);
+    }
+    return merged;
   }
-  if (!client) {
-    return { ok: false, reason: "Supabase is unavailable. Check the connection and retry." };
-  }
-
-  let currentRemoteVer = knownRemoteVersion ?? 0;
-  if (checkStale) {
-    const { data: currentRow, error: readErr } = await client
-      .from("app_state").select("data").eq("id", 1).maybeSingle();
-    if (readErr) return { ok: false, error: readErr };
-    const remoteData = currentRow?.data && typeof currentRow.data === "object" ? currentRow.data : null;
-    if (remoteData) {
-      const remoteVer = Number(remoteData.meta?.version) || 0;
-      const remoteTs = Number(remoteData._ts) || 0;
-      const remoteClient = String(remoteData._client || "");
-      const expVer = expectedVersion != null ? Number(expectedVersion) : (knownRemoteVersion ?? 0);
-      const expTs = Number(expectedTs) || knownRemoteTs || 0;
-      currentRemoteVer = Math.max(currentRemoteVer, remoteVer);
-      const versionStale = remoteVer > expVer;
-      const tsStale = remoteClient && remoteClient !== CLIENT_ID && (
-        (expTs > 0 && remoteTs > expTs) ||
-        (knownRemoteVersion === null && !isEmptyDB(remoteData) && expTs === 0)
-      );
-      if (versionStale || tsStale) {
-        return { ok: false, stale: true, remoteData };
+  if (local && typeof local === "object" && !Array.isArray(local) && base && !Array.isArray(base)) {
+    const merged = {...remote};
+    for (const key of new Set([...Object.keys(base),...Object.keys(local)])) {
+      if (!(key in local)) delete merged[key];
+      else {
+        const value = replayDataChanges(base[key],local[key],remote?.[key]);
+        if (value !== undefined) merged[key] = value;
       }
     }
+    return merged;
   }
+  return local;
+}
 
-  // A plain write (scoring, auction, notes…) never intends to change Draw Slots, so
-  // restore any slot this device is missing — otherwise a stale device would erase the
-  // admin's assignment in app_state. Deliberate slot saves use checkStale and are exempt.
-  if (!checkStale) preserveAssignedSlots(db);
-
-  const payload = JSON.parse(JSON.stringify(db)); // exact snapshot of the latest state
-  ensureDbMeta(payload);
-  payload.meta.version = Math.max(Number(payload.meta.version) || 0, currentRemoteVer + 1);
-  ensureDbMeta(db);
-  db.meta.version = payload.meta.version;
-  try { localStorage.setItem(DB_KEY, JSON.stringify(db)); } catch {}
-
-  const { error } = await client.from("app_state").upsert({ id: 1, data: payload });
-  if (error) return { ok: false, error };
-
-  captureRemoteSlots(payload.teams);
-  knownRemoteVersion = payload.meta.version;
-  knownRemoteTs = Number(payload._ts) || Date.now();
-  knownRemoteClient = String(payload._client || CLIENT_ID);
-  lastRemoteJSON = JSON.stringify(payload);
-  clearPendingLocalWrite();
-  return { ok: true, payload };
+async function pushRemoteOnce() {
+  if (!remoteLoaded) return blockUnloadedSave();
+  const role = session?.role;
+  if (role !== "admin" && role !== "owner") return {ok:false,reason:"Read only"};
+  const owner = session.email || session.name;
+  const generation = saveGeneration;
+  syncRolesFromTeams();
+  const draft = structuredClone(db);
+  let base = editBase;
+  const client = sbClient || await getSupabaseClient();
+  if (!client) throw new Error("Supabase unavailable");
+  for (let attempt=0; attempt<4; attempt++) {
+    const result = await fetchLatestAppStateFromSupabase();
+    if (!result.ok) throw new Error(result.reason);
+    const latest = result.data;
+    if (recoverLegacyDraft && latest) {
+      if (Number(draft.meta?.version) <= Number(latest.meta?.version) && role === "admin") {
+        throw new Error("Legacy unsaved draft has no edit baseline; cannot safely overwrite newer shared data.");
+      }
+      base = latest;
+    }
+    if (!latest && role !== "admin") throw new Error("Cannot save notes without shared state");
+    let payload;
+    if (role === "owner") {
+      if (!owner) throw new Error("Missing note owner");
+      const own = notes => (notes || []).filter(n => n.owner === owner);
+      const notes = replayDataChanges(own(base.notes),own(draft.notes),own(latest.notes));
+      payload = {...latest,notes:[...(latest.notes || []).filter(n => n.owner !== owner),...notes]};
+    } else {
+      payload = latest ? replayDataChanges(base,draft,latest) : draft;
+    }
+    const version = latest?.meta?.version;
+    payload = {...payload,meta:{...payload.meta,version:(Number(version)||0)+1},
+      _ts:Math.max(Date.now(),(Number(latest?._ts)||0)+1),_client:CLIENT_ID};
+    let query;
+    if (!remoteLoaded) return blockUnloadedSave();
+    if (!usableSnapshot(payload)) throw new Error("Refusing to replace shared data with an empty database");
+    const removals = ["players","teams"].map(key => {
+      const count = (latest[key]?.length || 0) - (payload[key]?.length || 0);
+      return count > 0 ? count + " " + key : "";
+    }).filter(Boolean);
+    if (removals.length && (role !== "admin" || !confirm("This will remove " + removals.join(" and ") + ". Are you sure?"))) {
+      if (generation === saveGeneration) {
+        clearPendingLocalWrite();
+        applyAuthoritativeRemoteData(latest);
+      }
+      return {ok:false,cancelled:true};
+    }
+    query = client.from("app_state").update({data:payload}).eq("id",1);
+    query = version == null ? query.is("data->meta->>version",null) : query.eq("data->meta->>version",String(version));
+    const {data,error} = await query.select("id").maybeSingle();
+    if (error?.code === "23505" && !latest) continue;
+    if (error) throw error;
+    if (!data) continue;
+    recoverLegacyDraft = false;
+    if (generation === saveGeneration) {
+      clearPendingLocalWrite();
+      applyAuthoritativeRemoteData(payload);
+      try { localStorage.removeItem(editBaseKey); } catch {}
+    } else {
+      const rebased = replayDataChanges(draft,db,payload);
+      Object.assign(db,rebased);
+      editBase = structuredClone(payload);
+      try {
+        localStorage.setItem(editBaseKey,JSON.stringify(editBase));
+        localStorage.setItem(editBaseKey + ":draft",JSON.stringify(db));
+        localStorage.setItem(DB_KEY,JSON.stringify(db));
+      } catch {}
+    }
+    if (role === "admin" && remoteLoaded) {
+      const signal = {type:"data",dataRev:payload._ts};
+      liveAuctionBroadcastChannel?.send({type:"broadcast",event:"data",payload:signal}).catch(console.warn);
+      const {error:signalError} = await client.from("live_auction").upsert({id:2,state:{dataRev:payload._ts}});
+      if (signalError) console.warn("Data saved; revision notification failed",signalError);
+    }
+    return {ok:true,payload};
+  }
+  throw new Error("Shared data changed during save; retry");
 }
 
 function enqueueRemotePush(options = {}) {
@@ -691,8 +821,15 @@ function enqueueRemotePush(options = {}) {
   upsertBusy = true;
   const run = async () => {
     try {
-      return await pushRemoteOnce(options);
+      const result = await pushRemoteOnce(options);
+      saveStatus = !remoteLoaded ? SAVE_BLOCKED : result.ok ? "Saved ✓" : result.cancelled ? "" : "Not saved. Retry";
+      return result;
+    } catch (error) {
+      saveStatus = "Not saved. Retry";
+      console.warn("Shared data not saved",error);
+      return {ok:false,error};
     } finally {
+      showDataStatus();
       activeRemoteWrites = Math.max(0, activeRemoteWrites - 1);
       upsertBusy = activeRemoteWrites > 0;
     }
@@ -703,7 +840,7 @@ function enqueueRemotePush(options = {}) {
 }
 
 function pushRemote() {
-  if (upsertBusy) { upsertQueued = true; return; }
+  upsertTimer = null;
   const waiters = debouncedSaveWaiters;
   debouncedSaveWaiters = [];
   enqueueRemotePush().then(result => {
@@ -716,6 +853,17 @@ function pushRemote() {
 }
 
 function saveDB(targetDb, options = {}) {
+  syncRolesFromTeams();
+  if (!remoteLoaded) return Promise.resolve(blockUnloadedSave());
+  if (session?.role !== "admin" && !(session?.role === "owner" && options.section === "notes")) {
+    return Promise.resolve({ok:false,reason:"Read only"});
+  }
+  if (!hasPendingLocalWrite(session.role)) {
+    try { localStorage.setItem(editBaseKey,JSON.stringify(editBase)); } catch {}
+  }
+  saveGeneration++;
+  saveStatus = "Saving…";
+  showDataStatus();
   // Stamp WHO wrote it and WHEN so receivers can ignore this device's echo and
   // guard against stale writes.
   const meta = ensureDbMeta(targetDb);
@@ -723,7 +871,11 @@ function saveDB(targetDb, options = {}) {
   targetDb.meta = { ...meta, version: nextVersion };
   targetDb._client = CLIENT_ID;
   targetDb._ts = Date.now();
-  localStorage.setItem(DB_KEY, JSON.stringify(targetDb));
+  try {
+    const serialized = JSON.stringify(targetDb);
+    localStorage.setItem(DB_KEY, serialized);
+    localStorage.setItem(editBaseKey + ":draft", serialized);
+  } catch {}
   markPendingLocalWrite(session?.role, targetDb._ts);
 
   if (options && options.immediate) {
@@ -745,6 +897,17 @@ function saveDB(targetDb, options = {}) {
 }
 
 const db = loadDB();
+const editBaseKey = DB_KEY + ":base:" + (session.email || session.name || session.role);
+let editBase = structuredClone(db);
+let recoverLegacyDraft = false;
+if (hasPendingLocalWrite(session.role)) {
+  try {
+    const baseline = JSON.parse(localStorage.getItem(editBaseKey));
+    recoverLegacyDraft = !baseline;
+    editBase = baseline || editBase;
+    Object.assign(db,JSON.parse(localStorage.getItem(editBaseKey + ":draft")) || {});
+  } catch {}
+}
 ensureDbMeta(db);
 let liveAuctionRevision = 0;
 let liveAuctionRevisionInitialized = false;
@@ -848,6 +1011,11 @@ function buildLiveAuctionBroadcastPayload({ ended = false } = {}) {
       photoUrl: playerRemotePhotoUrl(currentPlayer) || null,
     } : null,
     counts: liveCountsSnapshot(),
+    // The full team list (id + name only) so every viewer can fill the team dropdown even
+    // before the shared snapshot arrives or when the live row was written without squads.
+    teams: (Array.isArray(db.teams) ? db.teams : [])
+      .filter(team => team && team.id != null)
+      .map(team => ({ id: team.id, name: team.name || "" })),
     event: {
       id: broadcastEventId(event),
       type: String(event.type || "update"),
@@ -881,7 +1049,13 @@ function applyLiveAuctionBroadcast(payload) {
   liveAuctionLastBroadcastRev = Math.max(liveAuctionLastBroadcastRev, rev);
   liveAuctionLastMessageAt = Date.now();
   const current = liveAuctionRow && typeof liveAuctionRow === "object" ? liveAuctionRow : {};
-  const squads = { ...(current.squads || {}) };
+  // A broadcast carries only the ONE team that just changed (payload.squad) and never the full
+  // team list, so whatever squads/teams are already held must survive the merge. Building an
+  // empty object here made viewers believe the auction had no teams at all (empty dropdown,
+  // "No squad yet", no remaining points / player count).
+  const currentSquads = current.squads && typeof current.squads === "object" && !Array.isArray(current.squads)
+    ? current.squads : {};
+  const squads = { ...currentSquads };
   if (payload.squad?.teamId != null) squads[String(payload.squad.teamId)] = payload.squad;
   const receivedAt = Date.now();
   const state = {
@@ -894,8 +1068,12 @@ function applyLiveAuctionBroadcast(payload) {
     nextPhotoUrl: payload.next?.[0]?.photoUrl || null,
     lastEvent: payload.event || current.lastEvent || { type: "update", ts: receivedAt },
     events: payload.event ? [payload.event] : (current.events || []),
-    squads,
+    teams: Array.isArray(payload.teams) && payload.teams.length
+      ? payload.teams
+      : (Array.isArray(current.teams) ? current.teams : []),
   };
+  if (Object.keys(squads).length) state.squads = squads;
+  else delete state.squads;
   console.info("[auction-timing] broadcast received", {
     rev,
     receiveMs: Math.max(0, receivedAt - (Number(payload.sentAt) || receivedAt)),
@@ -945,6 +1123,9 @@ function startLiveAuctionBroadcast() {
         config: { broadcast: { self: false, ack: false } },
       });
       liveAuctionBroadcastChannel
+        .on("broadcast", {event:"data"}, ({payload}) => {
+          if (!document.hidden && Number(payload?.dataRev) > appliedDataRev) initRemoteDB();
+        })
         .on("broadcast", { event: "stage" }, ({ payload }) => applyLiveAuctionBroadcast(payload))
         .on("broadcast", { event: "ping" }, ({ payload }) => {
           liveAuctionLastReadAt = Date.now();
@@ -986,6 +1167,7 @@ function sendLiveAuctionPing() {
 // ended within a second, independent of the heavy app_state save. Retries a few times
 // and resolves with the row on success, rejects after the last attempt.
 function writeLiveAuctionStatusRow(status, { retries = 3, intervalMs = 1000 } = {}) {
+  if (!remoteLoaded) return Promise.resolve(blockUnloadedSave());
   const row = { ...status, rev: nextLiveAuctionRevision(), ts: Date.now() };
   liveAuctionRevision = row.rev;
   liveAuctionRevisionInitialized = true;
@@ -1017,6 +1199,7 @@ function writeLiveAuctionStatusRow(status, { retries = 3, intervalMs = 1000 } = 
     if (!client) throw new Error("Supabase is unavailable. Check the connection and retry.");
     let lastError;
     for (let attempt = 0; attempt < retries; attempt++) {
+      if (!remoteLoaded) return blockUnloadedSave();
       try {
         const { error } = await client.from("live_auction")
           .upsert({ id: 1, state: row, updated_at: new Date(row.ts).toISOString() });
@@ -1115,6 +1298,25 @@ function notifyAuctionLiveStatus() {
   liveAuctionStatusListeners.forEach(listener => listener(status, metadata));
 }
 
+// The live_auction row is published in two shapes: the full state (with `teams` and the
+// `squads` snapshot) and the small start/reset/end status row, which deliberately carries
+// neither. Because the status row has a newer rev it would otherwise replace a full state and
+// leave every viewer with an empty dropdown and "No squad yet", so valid squad data is kept
+// whenever the incoming state does not bring its own.
+function mergeLiveAuctionSquadData(previous, incoming) {
+  if (!previous || typeof previous !== "object") return incoming;
+  if (!incoming || typeof incoming !== "object") return incoming;
+  const hasEntries = value => !!value && typeof value === "object" &&
+    !Array.isArray(value) && Object.keys(value).length > 0;
+  const merged = { ...incoming };
+  if (!hasEntries(merged.squads) && hasEntries(previous.squads)) merged.squads = previous.squads;
+  if (!(Array.isArray(merged.teams) && merged.teams.length) &&
+      Array.isArray(previous.teams) && previous.teams.length) {
+    merged.teams = previous.teams;
+  }
+  return merged;
+}
+
 function acceptAuctionLiveStatus(state, readable, connected = readable) {
   liveAuctionConnectionAvailable = !!connected;
   const hasStatus = state && typeof state === "object" &&
@@ -1134,7 +1336,7 @@ function acceptAuctionLiveStatus(state, readable, connected = readable) {
     const acceptEnded = isEnded && timestamp > 0 && timestamp >= liveAuctionStatusTimestamp;
     if (revision > liveAuctionStatusRevision || timestamp > liveAuctionStatusTimestamp ||
         acceptEnded || isNewAuction) {
-      liveAuctionRow = state;
+      liveAuctionRow = mergeLiveAuctionSquadData(liveAuctionRow, state);
       liveAuctionRowReadable = true;
       liveAuctionStatusRevision = Math.max(liveAuctionStatusRevision, revision);
       liveAuctionStatusTimestamp = Math.max(liveAuctionStatusTimestamp, timestamp);
@@ -1361,6 +1563,7 @@ function buildLiveAuctionSquads() {
 }
 
 function publishLiveAuctionState({ resetRevision = false, ended = false } = {}) {
+  if (!remoteLoaded) return blockUnloadedSave();
   // Fast path: send only the changed stage/player/counts before any full squad build
   // or persistence work. The full row below remains the late-join backup.
   const fastPayload = buildLiveAuctionBroadcastPayload({ ended });
@@ -1461,6 +1664,7 @@ function publishLiveAuctionState({ resetRevision = false, ended = false } = {}) 
       let lastError;
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
+          if (!remoteLoaded) return blockUnloadedSave();
           const { error } = await client.from("live_auction").upsert({
             id: 1,
             state,
@@ -1728,6 +1932,7 @@ function getTeamSquad(teamName, data = db) {
   return (data && Array.isArray(data.players) ? data.players : [])
     .filter(player => player && (
       player.soldTo === teamName ||
+      (team && sameTeamReference(player.teamId || player.team, team.id || team.name)) ||
       (team && playerCaptainTeams(player)
         .some(captainTeam => String(captainTeam.id) === String(team.id)))
     ));
@@ -1860,8 +2065,15 @@ function updateTeamPreviewImage(imageId, placeholderId, source) {
 function refreshTeamFormPreviews(team) {
   const currentTeam = team && (db.teams || []).find(item =>
     String(item.id) === String(team.id));
-  const captain = currentTeam ? teamCaptainPlayer(currentTeam) : null;
-  const iconPlayer = currentTeam ? teamIconPlayer(currentTeam) : null;
+  // The preview must follow the player picked in the drop-down, so a team that only kept
+  // the owner/icon NAME (no stored id) still shows the right photo and name below it.
+  const form = document.getElementById("teams-form");
+  const ownerSelect = form && form.elements.ownerPlayerId;
+  const iconSelect = form && form.elements.iconPlayerId;
+  const captain = (ownerSelect && ownerSelect.value && findPlayerById(ownerSelect.value)) ||
+    (currentTeam ? teamCaptainPlayer(currentTeam) : null);
+  const iconPlayer = (iconSelect && iconSelect.value && findPlayerById(iconSelect.value)) ||
+    (currentTeam ? teamIconPlayer(currentTeam) : null);
   const ownerName = document.getElementById("team-owner-display");
   const iconName = document.getElementById("team-icon-player-display");
   if (ownerName) ownerName.textContent = captain ? captain.name || "Not Assigned" : "Not Assigned";
@@ -1908,6 +2120,78 @@ function removePlayerCaptainTeam(player, team) {
   const primary = captainTeams[captainTeams.length - 1] || null;
   player.captainTeamId = primary ? String(primary.id) : "";
   player.captainFor = primary ? primary.name : "";
+}
+
+// Team records are the only persisted source for captain/icon assignments.
+// Player role fields are a compatibility projection used by the existing renderers.
+function syncRolesFromTeams() {
+  const players = Array.isArray(db.players) ? db.players : [];
+  const teams = Array.isArray(db.teams) ? db.teams : [];
+  players.forEach(player => {
+    player.captainFor = "";
+    player.captainTeamId = "";
+    player.captainTeamIds = [];
+    player.iconFor = "";
+    player.iconTeamId = "";
+  });
+  const usedCaptains = new Set();
+  const usedIcons = new Set();
+  teams.forEach(team => {
+    if (!team || typeof team !== "object") return;
+    const teamId = String(team.id || "");
+    const squad = players.filter(player => sameTeamReference(
+      player.teamId || player.soldTo || player.team, team.id || team.name));
+    const captain = players.find(player => String(player.id) === String(team.ownerPlayerId || ""));
+    const icon = players.find(player => String(player.id) === String(team.iconPlayerId || ""));
+    if (captain && squad.includes(captain) && !usedCaptains.has(String(captain.id))) {
+      captain.captainFor = String(team.name || "");
+      captain.captainTeamId = teamId;
+      captain.captainTeamIds = [teamId];
+      usedCaptains.add(String(captain.id));
+      team.owner = String(captain.name || "").trim();
+      team.ownerPhoto = playerPhotoSrc(captain);
+    }
+    if (icon && squad.includes(icon) && !usedIcons.has(String(icon.id))) {
+      icon.iconFor = String(team.name || "");
+      icon.iconTeamId = teamId;
+      usedIcons.add(String(icon.id));
+      team.iconPlayer = String(icon.name || "").trim();
+      team.iconPlayerPhoto = playerPhotoSrc(icon);
+    }
+  });
+  return db;
+}
+
+let roleConflictReportShown = false;
+function reportRoleConflicts(previousPlayers = []) {
+  if (roleConflictReportShown || session?.role !== "admin") return;
+  const conflicts = [];
+  const oldById = new Map(previousPlayers.map(player => [String(player.id), player]));
+  (db.teams || []).forEach(team => {
+    const captain = findPlayerById(team.ownerPlayerId);
+    if (captain && String(team.owner || "").trim() !== String(captain.name || "").trim()) {
+      conflicts.push(`${team.name}: owner name does not match ${captain.name}`);
+    }
+    if (captain && team.email && captain.email &&
+        String(team.email).trim().toLowerCase() !== String(captain.email).trim().toLowerCase()) {
+      conflicts.push(`${team.name}: captain email does not match ${captain.name}`);
+    }
+  });
+  oldById.forEach((old, id) => {
+    const now = findPlayerById(id);
+    if (!now) return;
+    if (String(old.captainTeamId || "") !== String(now.captainTeamId || "") ||
+        String(old.iconTeamId || "") !== String(now.iconTeamId || "")) {
+      conflicts.push(`${now.name}: player role flags differ from the team record`);
+    }
+  });
+  if (!conflicts.length) return;
+  roleConflictReportShown = true;
+  const panel = document.createElement("div");
+  panel.id = "role-conflicts";
+  panel.className = "registrations-load-error";
+  panel.innerHTML = `<strong>Check these roles</strong><ul>${conflicts.map(item => `<li>${esc(item)}</li>`).join("")}</ul>`;
+  (document.querySelector("main") || document.body).prepend(panel);
 }
 
 function syncCaptainToTeam(player, team) {
@@ -2058,30 +2342,6 @@ function normalizePlayerTeams() {
       player.soldTo = "";
     }
 
-    const captainTeams = [];
-    [
-      ...(Array.isArray(player.captainTeamIds) ? player.captainTeamIds : []),
-      player.captainTeamId,
-      player.captainFor,
-    ].forEach(reference => {
-      const team = teamForReference(reference);
-      if (team && !captainTeams.some(item => String(item.id) === String(team.id))) {
-        captainTeams.push(team);
-      }
-    });
-    const primaryCaptain = teamForReference(player.captainTeamId) ||
-      teamForReference(player.captainFor) || captainTeams[captainTeams.length - 1] || null;
-    if (primaryCaptain && !captainTeams.some(item => String(item.id) === String(primaryCaptain.id))) {
-      captainTeams.push(primaryCaptain);
-    }
-    player.captainTeamIds = captainTeams.map(team => String(team.id));
-    player.captainTeamId = primaryCaptain ? String(primaryCaptain.id) : "";
-    player.captainFor = primaryCaptain ? primaryCaptain.name : "";
-
-    const iconTeam = teamForReference(player.iconTeamId) || teamForReference(player.iconFor);
-    player.iconTeamId = iconTeam ? String(iconTeam.id) : "";
-    player.iconFor = iconTeam ? iconTeam.name : "";
-
     if (JSON.stringify(player) !== previous) {
       changedPlayerIds.add(player.id);
       changed = true;
@@ -2116,75 +2376,15 @@ function normalizePlayerTeams() {
     if (JSON.stringify(team) !== previous) changed = true;
   });
 
-  const captainByTournament = new Map();
-  const tournamentsByPlayer = new Map();
-  db.players.forEach(player => {
-    const accepted = [];
-    playerCaptainTeams(player).forEach(team => {
-      const tournamentKey = tournamentKeyForTeam(team);
-      const playerKey = `${player.id}:${tournamentKey}`;
-      const teamKey = `${tournamentKey}:${team.id}`;
-      if (tournamentsByPlayer.has(playerKey) || captainByTournament.has(teamKey)) {
-        changed = true;
-        changedPlayerIds.add(player.id);
-        return;
-      }
-      accepted.push(team);
-      tournamentsByPlayer.set(playerKey, team);
-      captainByTournament.set(teamKey, player);
-    });
-    if (accepted.length !== playerCaptainTeams(player).length) {
-      player.captainTeamIds = accepted.map(team => String(team.id));
-      const primary = accepted[accepted.length - 1] || null;
-      player.captainTeamId = primary ? String(primary.id) : "";
-      player.captainFor = primary ? primary.name : "";
-    }
-  });
-
-  const iconByTeam = new Map();
-  db.players.forEach(player => {
-    const iconTeam = playerIconTeam(player);
-    if (!iconTeam) return;
-    const key = String(iconTeam.id);
-    if (iconByTeam.has(key)) {
-      setPlayerIconTeam(player, null);
-      changedPlayerIds.add(player.id);
-      changed = true;
-      return;
-    }
-    iconByTeam.set(key, player);
-  });
-
-  db.teams.forEach(team => {
-    const captain = db.players.find(player => playerIsCaptainOf(player, team));
-    const iconPlayer = db.players.find(player => playerIsIconOf(player, team));
-    const previous = JSON.stringify([
-      team.owner, team.ownerPlayerId, team.ownerPhoto,
-      team.iconPlayerId, team.iconPlayer, team.iconPlayerPhoto,
-    ]);
-    if (captain) {
-      team.owner = String(captain.name || "").trim();
-      team.ownerPlayerId = String(captain.id);
-      team.ownerPhoto = playerPhotoSrc(captain);
-    } else {
-      team.owner = "";
-      team.ownerPlayerId = "";
-      team.ownerPhoto = "";
-    }
-    if (iconPlayer) {
-      team.iconPlayerId = String(iconPlayer.id);
-      team.iconPlayer = String(iconPlayer.name || "").trim();
-      team.iconPlayerPhoto = playerPhotoSrc(iconPlayer);
-    } else {
-      team.iconPlayerId = "";
-      team.iconPlayer = "";
-      team.iconPlayerPhoto = "";
-    }
-    if (JSON.stringify([
-      team.owner, team.ownerPlayerId, team.ownerPhoto,
-      team.iconPlayerId, team.iconPlayer, team.iconPlayerPhoto,
-    ]) !== previous) changed = true;
-  });
+  const beforeRoles = JSON.stringify(db.players.map(player => [
+    player.id, player.captainFor, player.captainTeamId, player.captainTeamIds,
+    player.iconFor, player.iconTeamId,
+  ]));
+  syncRolesFromTeams();
+  if (beforeRoles !== JSON.stringify(db.players.map(player => [
+    player.id, player.captainFor, player.captainTeamId, player.captainTeamIds,
+    player.iconFor, player.iconTeamId,
+  ]))) changed = true;
   db.teams.forEach(team => {
     const expectedIds = [...new Set(getTeamSquad(team.name).map(player => player.id))];
     if (JSON.stringify(team.players || []) !== JSON.stringify(expectedIds)) {
@@ -2256,19 +2456,111 @@ function confirmSlotSwap(slot, teamName) {
   });
 }
 
-// Lightweight toast for non-auction pages
-function showToast(msg) {
-  let t = document.getElementById("app-toast");
-  if (!t) {
-    t = document.createElement("div");
-    t.id = "app-toast";
-    t.className = "app-toast";
-    document.body.appendChild(t);
+/* Toast queue: one container under <body>, spring in, progress bar, quick exit.
+   Toasts never stack or overlap and never delay the action that raised them. */
+const toastQueue = [];
+let toastActive = null;
+let toastContainer = null;
+
+function getToastContainer() {
+  if (toastContainer && toastContainer.isConnected) return toastContainer;
+  toastContainer = document.createElement("div");
+  toastContainer.id = "app-toast-container";
+  toastContainer.className = "app-toast-container";
+  document.body.appendChild(toastContainer);
+  return toastContainer;
+}
+
+function showToast(msg, options) {
+  const opts = typeof options === "number" ? { duration: options } : (options || {});
+  const text = String(msg == null ? "" : msg);
+  // Collapse duplicate consecutive messages but always keep the newest.
+  const last = toastQueue[toastQueue.length - 1] || toastActive;
+  if (last && last.text === text && last.pending !== false) return;
+  const duration = Number.isFinite(opts.duration) ? opts.duration
+    : /sold/i.test(text) ? 4000 : 3000;
+  toastQueue.push({ text, duration, kind: opts.kind || "" });
+  if (toastActive) toastActive.exitEarly = true;
+  else drainToastQueue();
+}
+
+function drainToastQueue() {
+  if (toastActive || !toastQueue.length) return;
+  const next = toastQueue.shift();
+  const container = getToastContainer();
+  const el = document.createElement("div");
+  el.className = `app-toast show${next.kind ? ` is-${next.kind}` : ""}`;
+  el.setAttribute("role", "status");
+  const body = document.createElement("span");
+  body.className = "app-toast-body";
+  body.textContent = next.text;
+  const bar = document.createElement("span");
+  bar.className = "app-toast-bar";
+  bar.style.animationDuration = `${next.duration}ms`;
+  el.append(body, bar);
+  container.appendChild(el);
+
+  toastActive = { text: next.text, pending: false, el, exitEarly: false };
+  let remaining = next.duration;
+  let startedAt = Date.now();
+  let timer = setTimeout(() => hide(), remaining);
+
+  function pause() {
+    clearTimeout(timer);
+    remaining -= Date.now() - startedAt;
+    el.classList.add("is-paused");
   }
-  t.textContent = msg;
-  t.classList.add("show");
-  clearTimeout(t._hide);
-  t._hide = setTimeout(() => t.classList.remove("show"), 2800);
+  function resume() {
+    startedAt = Date.now();
+    timer = setTimeout(() => hide(), Math.max(400, remaining));
+    el.classList.remove("is-paused");
+  }
+  el.addEventListener("pointerenter", pause);
+  el.addEventListener("pointerleave", resume);
+
+  const poll = setInterval(() => {
+    // A newer toast arrived: leave quickly (120ms) so the next one can enter.
+    if (toastActive && toastActive.exitEarly) hide(true);
+  }, 80);
+
+  function hide(quick) {
+    clearTimeout(timer);
+    clearInterval(poll);
+    if (toastActive && toastActive.el === el) toastActive = null;
+    el.classList.remove("show");
+    el.classList.toggle("is-exiting", !!quick);
+    const done = () => { el.remove(); drainToastQueue(); };
+    el.addEventListener("transitionend", done, { once: true });
+    setTimeout(done, quick ? 160 : 260);
+  }
+}
+
+// Smoothly roll a number from its current value to a new one (200ms).
+function animateNumber(el, value) {
+  if (!el) return;
+  const target = Number(value);
+  if (!Number.isFinite(target)) { el.textContent = String(value ?? ""); return; }
+  const from = Number(el.dataset.rollValue);
+  const previous = Number.isFinite(from) ? from : target;
+  el.dataset.rollValue = String(target);
+  if (previous === target || prefersReducedMotion()) { el.textContent = String(target); return; }
+  const startedAt = performance.now();
+  const duration = 200;
+  const step = now => {
+    const p = Math.min(1, (now - startedAt) / duration);
+    const eased = 1 - Math.pow(1 - p, 3);
+    el.textContent = String(Math.round(previous + (target - previous) * eased));
+    if (p < 1) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+
+let reducedMotionQuery = null;
+function prefersReducedMotion() {
+  if (!reducedMotionQuery && typeof window.matchMedia === "function") {
+    reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+  }
+  return !!(reducedMotionQuery && reducedMotionQuery.matches);
 }
 
 const celebrationLayer = document.getElementById("celebration-layer");
@@ -3721,7 +4013,7 @@ function bindListSection(key, fields, renderItem, filter) {
     listEl.classList.add("hidden");
     form.classList.remove("hidden");
     if (key === "players") refreshPlayerRoleSelects(null);
-    if (key === "teams") refreshTeamFormPreviews(null);
+    if (key === "teams") { refreshTeamRoleSelects(null); refreshTeamFormPreviews(null); }
   });
 
   if (playerPhotoInput) {
@@ -3846,7 +4138,7 @@ function bindListSection(key, fields, renderItem, filter) {
       }
     }
 
-    // Team roles and photos are derived from player records; the team form only edits team metadata.
+    // Team role IDs are persisted on the team; player role flags are projected later.
     let slotChangeToConfirm = null;
     const baseVersionForSave = knownRemoteVersion !== null ? knownRemoteVersion : (Number(db.meta?.version) || 0);
     const baseTsForSave = knownRemoteTs || Number(db._ts) || 0;
@@ -3866,6 +4158,39 @@ function bindListSection(key, fields, renderItem, filter) {
           normalizedTeamReference(teamBeingEdited.tournament) === normalizedTeamReference(data.tournament)
           ? String(teamBeingEdited.tournamentId || "")
           : "";
+      data.ownerPlayerId = String(form.elements.ownerPlayerId
+        ? form.elements.ownerPlayerId.value : (teamBeingEdited?.ownerPlayerId || ""));
+      data.iconPlayerId = String(form.elements.iconPlayerId
+        ? form.elements.iconPlayerId.value : (teamBeingEdited?.iconPlayerId || ""));
+      const captain = findPlayerById(data.ownerPlayerId);
+      if (captain) {
+        const typedEmail = String(data.email || "").trim().toLowerCase();
+        // Player records never stored an owner email, so the captain's registered email is
+        // resolved from the existing team records: the captain's own field first, then the
+        // team already owned by this captain. Only a genuine mismatch is blocked; a captain
+        // with no recorded email (a first-time assignment) is allowed through.
+        const teamRows = Array.isArray(db.teams) ? db.teams : [];
+        const knownEmail = String(captain.email || captain.emailId || "").trim().toLowerCase() ||
+          String((teamRows.find(team => team && team.email &&
+            String(team.ownerPlayerId || "") === String(captain.id)) || {}).email || "").trim().toLowerCase();
+        if (typedEmail && knownEmail && typedEmail !== knownEmail) {
+          showToast("Owner email must belong to the selected captain.");
+          return;
+        }
+        data.owner = String(captain.name || "").trim();
+        data.ownerPhoto = playerPhotoSrc(captain);
+      } else {
+        data.owner = String(form.elements.owner?.value || teamBeingEdited?.owner || "").trim();
+        data.ownerPhoto = teamBeingEdited?.ownerPhoto || "";
+      }
+      const icon = findPlayerById(data.iconPlayerId);
+      if (icon) {
+        data.iconPlayer = String(icon.name || "").trim();
+        data.iconPlayerPhoto = playerPhotoSrc(icon);
+      } else {
+        data.iconPlayer = String(form.elements.iconPlayer?.value || teamBeingEdited?.iconPlayer || "").trim();
+        data.iconPlayerPhoto = teamBeingEdited?.iconPlayerPhoto || "";
+      }
 
       data.slot = normalizeSlot(data.slot);
       const previousSlot = normalizeSlot(teamBeingEdited?.slot);
@@ -3948,10 +4273,7 @@ function bindListSection(key, fields, renderItem, filter) {
         const flaggedIcon = players.find(player => player !== existingPlayer &&
           (player.iconTeamId || player.iconFor) &&
           sameTeamReference(player.iconTeamId || player.iconFor, selectedIconTeam.id));
-        if (flaggedIcon) {
-          showPlayerRoleError(`${selectedIconTeam.name} already has ${flaggedIcon.name} as icon player`);
-          return;
-        }
+        if (flaggedIcon && !confirm(`${selectedIconTeam.name} already has ${flaggedIcon.name} as icon. Replace?`)) return;
       }
 
       const currentTeam = existingPlayer
@@ -3981,6 +4303,14 @@ function bindListSection(key, fields, renderItem, filter) {
 
     // Keep team and player captain records synchronized by their stable IDs.
     if (key === "players" && savedItem) {
+      const requestedCaptainTeam = teamForReference(data.captainTeamId || data.captainFor);
+      const requestedIconTeam = teamForReference(data.iconTeamId || data.iconFor);
+      const captainOccupant = requestedCaptainTeam && findPlayerById(requestedCaptainTeam.ownerPlayerId);
+      const iconOccupant = requestedIconTeam && findPlayerById(requestedIconTeam.iconPlayerId);
+      if (captainOccupant && String(captainOccupant.id) !== String(savedItem.id) &&
+          !confirm(`${requestedCaptainTeam.name} already has ${captainOccupant.name} as captain. Replace?`)) return;
+      if (iconOccupant && String(iconOccupant.id) !== String(savedItem.id) &&
+          !confirm(`${requestedIconTeam.name} already has ${iconOccupant.name} as icon. Replace?`)) return;
       const previousCaptainTeams = (playerRoleStateBeforeSave.captainTeamIds || [])
         .map(teamForReference).filter(Boolean);
       const previousPrimaryCaptain = teamForReference(
@@ -4014,6 +4344,31 @@ function bindListSection(key, fields, renderItem, filter) {
       if (selectedCaptainTeam) syncCaptainToTeam(savedItem, selectedCaptainTeam);
 
       setPlayerIconTeam(savedItem, teamForReference(data.iconTeamId || data.iconFor));
+      // Re-apply the team source fields after legacy compatibility helpers run.
+      (db.teams || []).forEach(team => {
+        if (String(team.ownerPlayerId || "") === String(savedItem.id) &&
+            (!requestedCaptainTeam || String(team.id) !== String(requestedCaptainTeam.id))) {
+          team.ownerPlayerId = ""; team.owner = ""; team.ownerPhoto = "";
+        }
+        if (String(team.iconPlayerId || "") === String(savedItem.id) &&
+            (!requestedIconTeam || String(team.id) !== String(requestedIconTeam.id))) {
+          team.iconPlayerId = ""; team.iconPlayer = ""; team.iconPlayerPhoto = "";
+        }
+      });
+      if (requestedCaptainTeam) {
+        requestedCaptainTeam.ownerPlayerId = String(savedItem.id);
+        requestedCaptainTeam.owner = String(savedItem.name || "").trim();
+        requestedCaptainTeam.ownerPhoto = playerPhotoSrc(savedItem);
+      }
+      if (requestedIconTeam) {
+        requestedIconTeam.iconPlayerId = String(savedItem.id);
+        requestedIconTeam.iconPlayer = String(savedItem.name || "").trim();
+        requestedIconTeam.iconPlayerPhoto = playerPhotoSrc(savedItem);
+      }
+      syncRolesFromTeams();
+      if (requestedCaptainTeam && requestedIconTeam && String(requestedCaptainTeam.id) === String(requestedIconTeam.id)) {
+        showToast(`${savedItem.name} is both captain and icon of ${requestedCaptainTeam.name}`);
+      }
     }
 
     // Move a newly chosen player photo to Supabase Storage and store its public URL.
@@ -4055,7 +4410,7 @@ function bindListSection(key, fields, renderItem, filter) {
       saveSlotsWithConfirmation(slotChangeToConfirm, baseVersionForSave, baseTsForSave, expectedSlots);
       return;
     }
-    saveDB(db);
+    saveDB(db,{section:key});
     renderList(key, renderItem, filter);
     form.classList.add("hidden");
     listEl.classList.remove("hidden");
@@ -4101,7 +4456,7 @@ function bindListSection(key, fields, renderItem, filter) {
         }
         db[key] = db[key].filter(i => String(i.id) !== String(id));
         if (key === "teams" || key === "players") normalizePlayerTeams();
-        saveDB(db);
+        saveDB(db,{section:key});
         renderList(key, renderItem, filter);
       }
     } else if (action === "edit") {
@@ -4141,6 +4496,7 @@ function bindListSection(key, fields, renderItem, filter) {
       }
       if (key === "teams") {
         releaseTeamLogoPreviewObjectUrl();
+        refreshTeamRoleSelects(item);
         refreshTeamFormPreviews(item);
       }
       form.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -4155,6 +4511,10 @@ function getTeamSquadSource(team, liveStatusOverride = null) {
   const teamName = String(t.name || "");
   const teamId = String(t.id ?? "");
   const statusObj = liveStatusOverride || (liveAuctionRowReadable ? liveAuctionRow : null);
+  // While an auction is live the published live squads are the source of truth. The admin
+  // publishes purse-left, squad count and rows on every sale, and the heavy app_state save
+  // is deferred, so a JSON timestamp comparison against knownRemoteTs would wrongly ignore
+  // the fresh live squad and leave the page stuck on the pre-sale numbers.
   const liveSquads = isAuctionLive() && statusObj?.squads &&
     typeof statusObj.squads === "object" && !Array.isArray(statusObj.squads)
     ? statusObj.squads
@@ -4582,6 +4942,56 @@ function refreshPlayerRoleSelects(excludeId) {
       sel.value = selected ? teamSelectionValue(selected) : "";
       if (label) label.classList.toggle("hidden", available.length === 0);
     });
+}
+
+function refreshTeamRoleSelects(team = null) {
+  const form = document.getElementById("teams-form");
+  if (!form) return;
+  const current = team || (form.elements.name?.value
+    ? (db.teams || []).find(item => samePlayerName(item.name, form.elements.name.value)) : null);
+  const players = (db.players || []).filter(player => player &&
+    sameTeamReference(player.teamId || player.soldTo || player.team, current?.id || current?.name));
+  [
+    ["ownerPlayerId", "Owner / Captain", current?.ownerPlayerId || "", "owner"],
+    ["iconPlayerId", "Icon Player", current?.iconPlayerId || "", "iconPlayer"],
+  ].forEach(([name, labelText, selected, textName]) => {
+    let select = form.elements[name];
+    if (!select) {
+      const label = Array.from(form.querySelectorAll("label")).find(item =>
+        item.textContent.trim().startsWith(labelText));
+      if (!label) return;
+      select = document.createElement("select");
+      select.name = name;
+      select.innerHTML = `<option value="">Free text / None</option>`;
+      // Insert between the label text and the photo/name preview so the "Owner / Captain"
+      // (and "Icon Player") label sits above the drop-down and the preview stays below it.
+      const preview = label.querySelector(".team-source-preview");
+      label.insertBefore(select, preview || label.firstChild);
+      select.addEventListener("change", () => refreshTeamFormPreviews(current));
+    }
+    let textInput = form.elements[textName];
+    if (!textInput) {
+      // Kept hidden so the old free-text value is preserved for save, but the visible
+      // form shows only the drop-down.
+      textInput = document.createElement("input");
+      textInput.type = "hidden";
+      textInput.name = textName;
+      select.closest("label")?.appendChild(textInput);
+    }
+    // A stored id that no longer resolves (or a team that only kept the owner/icon NAME)
+    // is re-linked to the matching player inside this team's own squad.
+    const storedId = String(select.value || selected || "");
+    const byId = players.find(player => String(player.id) === storedId);
+    const nameRef = current?.[textName];
+    const byName = !byId && nameRef
+      ? players.filter(player => samePlayerName(player.name, nameRef))
+      : [];
+    const resolved = byId ? storedId : byName.length === 1 ? String(byName[0].id) : "";
+    select.innerHTML = `<option value="">Free text / None</option>` +
+      players.map(player => `<option value="${esc(String(player.id))}">${esc(player.name || "Unnamed player")}</option>`).join("");
+    select.value = resolved;
+    textInput.value = current?.[textName] || "";
+  });
 }
 
 const q = sel => document.querySelector(sel);
@@ -5374,7 +5784,6 @@ function initViewerStage() {
   const failedPhotoUrls = new Set();
   let viewerExited = false;
   let viewerJoined = false;
-  let viewerTeamInitialized = false;
   let viewerSelectedTeamId = "";
   let lastRenderedSquadKey = "";
   let lastRenderedViewerTeamId = "";
@@ -5745,71 +6154,83 @@ function initViewerStage() {
   }
 
   function renderSquadFromStatus(state, force = false) {
-    const hasStateSquads = !!(state.squads && typeof state.squads === "object" && !Array.isArray(state.squads));
-    const statusTeams = Array.isArray(state.teams)
+    const squadsObj = state && state.squads && typeof state.squads === "object" &&
+      !Array.isArray(state.squads) ? state.squads : {};
+    // An EMPTY squads object must be treated as "no live squads". A broadcast payload only
+    // carries the one team that changed (and the small start/reset/end row carries none),
+    // so an empty object here would otherwise leave the viewer with an empty dropdown and
+    // "No squad yet" instead of the real squads.
+    const hasStateSquads = Object.keys(squadsObj).length > 0;
+    const statusTeams = Array.isArray(state?.teams)
       ? state.teams.filter(team => team && typeof team === "object" && team.id != null)
       : [];
-    const squadObjectTeams = hasStateSquads
-      ? Object.entries(state.squads).map(([id, entry]) => ({ id, name: entry?.name || "" }))
-      : [];
+    const squadObjectTeams = Object.entries(squadsObj)
+      .map(([id, entry]) => ({ id, name: entry?.name || "" }));
     const dbTeams = Array.isArray(db.teams)
       ? db.teams.filter(team => team && typeof team === "object" && team.id != null)
       : [];
-    const teams = hasStateSquads
-      ? (statusTeams.length ? statusTeams : squadObjectTeams)
-      : (dbTeams.length ? dbTeams : statusTeams);
+    // One dropdown for every role: the published live teams, the teams inside the live
+    // squads object and the teams already in the shared snapshot, de-duplicated by id. The
+    // snapshot team object is preferred so the remaining points are computed exactly like
+    // the Admin screen (it needs `purse`/`budget`).
+    const teams = [];
+    const seenTeamIds = new Set();
+    const addTeam = team => {
+      const key = String(team.id);
+      if (seenTeamIds.has(key)) return;
+      seenTeamIds.add(key);
+      const snapshotTeam = dbTeams.find(item => String(item.id) === key);
+      teams.push(snapshotTeam || { id: team.id, name: team.name || "" });
+    };
+    [statusTeams, squadObjectTeams, dbTeams].forEach(list => list.forEach(addTeam));
 
-    if (!viewerTeamInitialized) {
+    if (teams.length && !viewerSelectedTeamId) {
+      // First look for the owner's own team, then the team the admin is showing, then the
+      // first team in the list — never leave the dropdown without a selection.
       const ownerTeam = session.role === "owner"
         ? (Array.isArray(db.teams) ? db.teams : []).find(t =>
             (t.email || "").trim().toLowerCase() === (session.email || "").toLowerCase())
         : null;
       if (ownerTeam && teams.some(team => String(team.id) === String(ownerTeam.id))) {
         viewerSelectedTeamId = String(ownerTeam.id);
-      } else if (state.teamId != null && teams.some(team => String(team.id) === String(state.teamId))) {
+      } else if (state?.teamId != null && teams.some(team => String(team.id) === String(state.teamId))) {
         viewerSelectedTeamId = String(state.teamId);
       } else {
-        viewerSelectedTeamId = teams.length ? String(teams[0].id) : "";
+        viewerSelectedTeamId = String(teams[0].id);
       }
-      viewerTeamInitialized = true;
     }
 
     if (!teams.some(team => String(team.id) === viewerSelectedTeamId)) {
-      const defaultTeam = teams.find(team => String(team.id) === String(state.teamId));
+      const defaultTeam = teams.find(team => String(team.id) === String(state?.teamId));
       viewerSelectedTeamId = defaultTeam ? String(defaultTeam.id)
         : teams.length ? String(teams[0].id) : "";
     }
     if (vSquadTeam) vSquadTeam.disabled = false;
 
     const teamSwitched = lastRenderedViewerTeamId !== "" && lastRenderedViewerTeamId !== viewerSelectedTeamId;
-
-    if (hasStateSquads) {
-      const squadBody = document.getElementById("ao-squad-body");
-      const squadPurse = document.getElementById("ao-squad-purse");
-      const squadCount = document.getElementById("ao-squad-count");
-      if (vSquadTeam) {
-        const optionsSig = teams.map(team => `${team.id}:${team.name}`).join("|");
-        if (vSquadTeam.dataset.optionsSig !== optionsSig) {
-          vSquadTeam.innerHTML = teams.map(team =>
-            `<option value="${esc(team.id)}">${esc(team.name)}</option>`).join("");
-          vSquadTeam.dataset.optionsSig = optionsSig;
-        }
-        vSquadTeam.value = viewerSelectedTeamId;
+    const squadBody = document.getElementById("ao-squad-body");
+    const squadPurse = document.getElementById("ao-squad-purse");
+    const squadCount = document.getElementById("ao-squad-count");
+    if (vSquadTeam) {
+      const optionsSig = teams.map(team => `${team.id}:${team.name}`).join("|");
+      if (vSquadTeam.dataset.optionsSig !== optionsSig) {
+        vSquadTeam.innerHTML = teams.map(team =>
+          `<option value="${esc(team.id)}">${esc(team.name)}</option>`).join("");
+        vSquadTeam.dataset.optionsSig = optionsSig;
       }
-      const squadEntry = state.squads[viewerSelectedTeamId];
-      const renderKey = `squads|${JSON.stringify(squadEntry || null)}|${viewerSelectedTeamId}`;
+      vSquadTeam.value = viewerSelectedTeamId;
+    }
+
+    const squadEntry = hasStateSquads ? squadsObj[viewerSelectedTeamId] : null;
+
+    if (squadEntry && typeof squadEntry === "object") {
+      const renderKey = `squads|${JSON.stringify(squadEntry)}|${viewerSelectedTeamId}`;
       if (!force && renderKey === lastRenderedSquadKey && squadBody && squadBody.children.length > 0) {
         return;
       }
       lastRenderedSquadKey = renderKey;
       lastRenderedViewerTeamId = viewerSelectedTeamId;
 
-      if (!squadEntry || typeof squadEntry !== "object") {
-        if (squadBody) squadBody.innerHTML = `<tr><td colspan="4" class="squad-empty">No squad yet</td></tr>`;
-        if (squadPurse) squadPurse.textContent = "";
-        if (squadCount) squadCount.textContent = "";
-        return;
-      }
       const rawRows = Array.isArray(squadEntry.rows) ? squadEntry.rows : [];
       const rows = rawRows.map(row => {
         const dbPlayer = findPlayerById(row?.id);
@@ -5841,17 +6262,22 @@ function initViewerStage() {
       return;
     }
 
+    // No live squad for this team (yet, or ever) — the small start/reset/end row carries no
+    // squads and a sale only ships the one team that changed. Render from the shared snapshot
+    // so Captain, Icon and bought players are always listed, with the same remaining points
+    // and player count the Admin screen computes.
     const fallbackKey = `db|${db._ts ?? 0}|${appStateSnapshotLoading ? 1 : 0}|${viewerSelectedTeamId}`;
     if (!force && fallbackKey === lastRenderedSquadKey) return;
     lastRenderedSquadKey = fallbackKey;
     lastRenderedViewerTeamId = viewerSelectedTeamId;
-    const squadData = dbTeams.length ? db : { ...db, teams };
-    renderViewerSquadFromData(squadData, viewerSelectedTeamId, prevViewerSquadRowIds, teamSwitched);
+    renderViewerSquadFromData({ ...db, teams }, viewerSelectedTeamId, prevViewerSquadRowIds, teamSwitched);
   }
 
   window.__renderLiveAuctionSquad = () => {
     if (!viewerJoined || !currentLiveState) return;
-    if (currentLiveState.squads && typeof currentLiveState.squads === "object") {
+    const liveSquads = currentLiveState.squads;
+    if (liveSquads && typeof liveSquads === "object" && !Array.isArray(liveSquads) &&
+        Object.keys(liveSquads).length > 0) {
       refreshMountedThumbnailsFromDB();
       return;
     }
@@ -7486,7 +7912,7 @@ function tournamentPlayerRows() {
         }
         const result = await fetchLatestAppStateFromSupabase(8000);
         if (result.ok && result.data) {
-          applyAuthoritativeRemoteData(result.data, { render: false });
+          applyRemoteData(result.data,"fetch");
           return true;
         }
         return false;
@@ -8495,8 +8921,10 @@ function tournamentPlayerRows() {
 
 /* ---------- Live sync: viewers/owners see updates without refresh ---------- */
 function applyRemoteData(data, source = "remote") {
+  if (!remoteLoaded || !usableSnapshot(data)) return;
   if (!data || typeof data !== "object") return;
-  if (data._client && data._client === CLIENT_ID && source !== "storage") {
+  if (hasPendingLocalWrite(session.role)) return;
+  if (source === "remote" && data._client === CLIENT_ID && lastRemoteJSON === JSON.stringify(data)) {
     if (!((data._ts || 0) && (db._ts || 0) > (data._ts || 0))) {
       observeMatchCelebrations(data.matches);
       updateRequiredRunsTracker(data.matches);
@@ -8525,6 +8953,8 @@ function applyRemoteData(data, source = "remote") {
   const j = JSON.stringify(data);
   if (j === lastRemoteJSON) return;          // skip identical payloads (no flicker)
   applyAuthoritativeRemoteData(data, { render: true });
+  readFailed = false;
+  showDataStatus();
 }
 
 function scheduleLiveSyncReconnect() {
@@ -8544,7 +8974,7 @@ async function subscribeAppStateLiveSync() {
     liveSyncChannel = client
       .channel("app_state_global")
       .on("postgres_changes",
-        { event: "*", schema: "public", table: "app_state" },
+        { event: "*", schema: "public", table: "app_state", filter:"id=eq.1" },
         payload => {
           if (payload?.new?.data) applyRemoteData(payload.new.data, "remote");
           window.__onAppStateRealtime?.(payload);
@@ -8567,15 +8997,24 @@ function startLiveSync() {
   liveSyncStarted = true;
   if (sbClient || (SUPABASE_CONFIG.url && !SUPABASE_CONFIG.url.startsWith("PASTE"))) {
     subscribeAppStateLiveSync();
-  } else {
-    // localStorage fallback — same-browser tabs / no Supabase
-    setInterval(() => {
-      try { applyRemoteData(JSON.parse(localStorage.getItem(DB_KEY)), "storage"); } catch {}
-    }, 1500);
   }
+  let polling = false;
+  async function checkRevision() {
+    if (document.hidden || polling || !remoteLoaded) return;
+    polling = true;
+    try {
+      const client = sbClient || await getSupabaseClient();
+      const {data,error} = await client.from("live_auction").select("state").eq("id",2).maybeSingle();
+      if (error) throw error;
+      if (readFailed || !data || Number(data.state?.dataRev) > appliedDataRev) await initRemoteDB();
+    } catch {
+      await initRemoteDB();
+    } finally { polling = false; }
+  }
+  setInterval(checkRevision,5000);
+  document.addEventListener("visibilitychange",checkRevision);
   window.addEventListener("storage", event => {
-    if (event.key !== DB_KEY || !event.newValue) return;
-    try { applyRemoteData(JSON.parse(event.newValue), "storage"); } catch {}
+    if (event.key === DB_KEY && !document.hidden && !hasPendingLocalWrite(session.role)) checkRevision();
   });
 }
 
@@ -8592,6 +9031,10 @@ function initializePlayerRegistrationReview() {
   const recoveryResults = document.getElementById("approved-player-recovery-results");
   const recoveryNamesList = document.getElementById("approved-player-recovery-names");
   const recoveryWarning = document.getElementById("approved-player-recovery-warning");
+  const recoveryChecklist = document.getElementById("approved-player-recovery-checklist");
+  const recoveryAddButton = document.getElementById("add-selected-recovery");
+  const recoveryCancelButton = document.getElementById("cancel-recovery");
+  const recoveryAdded = document.getElementById("approved-player-recovery-added");
   const linkInput = document.getElementById("registration-share-link");
   const copyButton = document.getElementById("copy-registration-link");
   const skeletonEl = document.getElementById("registrations-loading-skeleton");
@@ -8608,6 +9051,7 @@ function initializePlayerRegistrationReview() {
   const roleAliases = { "Wicket Keeper": "Wicket-Keeper", "All Rounder": "All-Rounder" };
   const addedPlayers = new Map();
   let registrations = [];
+  let recoveryItems = [];
   let reviewBusy = false;
   let registrationToggleBusy = false;
   let requestGeneration = 0;
@@ -8648,6 +9092,62 @@ function initializePlayerRegistrationReview() {
   };
   const safePhoto = photo => typeof photo === "string" &&
     /^data:image\/(?:jpeg|png|webp|gif);base64,/i.test(photo) ? photo : "";
+
+  /* A registration is matched to a player ONLY by its unique registration id. The name is
+     never used to decide a duplicate: two different people can share a name, so name (or
+     case-insensitive name) comparison must never make a registration look "already added". */
+  const registrationIdOf = player => String(player && player.registrationId != null
+    ? player.registrationId : "").trim();
+  const playerNameKey = name => String(name == null ? "" : name).trim().toLowerCase();
+  // Index of already-imported players for fast "is this registration imported?" checks.
+  function buildImportIndex() {
+    const byRegistrationId = new Set();
+    const nameKeys = new Set();
+    (db.players || []).forEach(player => {
+      if (!player || typeof player !== "object") return;
+      const nameKey = playerNameKey(player.name);
+      if (nameKey) nameKeys.add(nameKey); // hint only; never used to skip an import
+      const regId = registrationIdOf(player);
+      if (regId) byRegistrationId.add(regId);
+    });
+    return { byRegistrationId, nameKeys };
+  }
+  // Imported ⟺ a player already carries this exact registration id. Nothing else counts.
+  function isRegistrationImported(index, registration) {
+    const regId = String(registration && registration.id != null ? registration.id : "").trim();
+    return !!(regId && index.byRegistrationId.has(regId));
+  }
+  // Add a brand-new player for a registration, keyed by registrationId. Unlike
+  // createPlayerRecord it allows a shared name (two different people, same name).
+  function addRegistrationPlayer({ name, role, photo, registrationId }) {
+    const player = {
+      id: uniqueRecordId(db.players),
+      registrationId: String(registrationId),
+      name,
+      role,
+      photo,
+      basePrice: 0,
+      team: "",
+      iconFor: "",
+      captainFor: "",
+    };
+    db.players.push(player);
+    assignPlayerToTeam(player.id, "— None —");
+    return player;
+  }
+  // Upload a registration player's photo to Storage; drop the data URL only on success.
+  async function uploadRegistrationPlayerPhoto(player, photo) {
+    try {
+      const { photoUrl, thumbUrl } = await uploadPlayerPhotoPair(player.id, photo);
+      player.photoUrl = photoUrl;
+      player.thumbUrl = thumbUrl || "";
+      if (player.photo === photo) player.photo = "";
+    } catch (error) {
+      console.error("Could not upload the approved player's photo to storage.", error);
+      player.photo = photo;
+      showToast("The photo could not be uploaded. The original photo is still saved — retry with \"Move photos to storage\".");
+    }
+  }
   const setMessage = (text, kind = "") => {
     messageEl.textContent = text;
     messageEl.className = `registration-message${kind ? ` is-${kind}` : ""}`;
@@ -8656,6 +9156,8 @@ function initializePlayerRegistrationReview() {
     refreshButton.disabled = reviewBusy;
     approveAllButton.disabled = reviewBusy || registrations.length === 0;
     if (recoverApprovedButton) recoverApprovedButton.disabled = reviewBusy;
+    if (recoveryAddButton) recoveryAddButton.disabled = reviewBusy;
+    if (recoveryCancelButton) recoveryCancelButton.disabled = reviewBusy;
     retryButton.disabled = reviewBusy;
     listEl.querySelectorAll("button").forEach(button => {
       const card = button.closest("[data-registration-id]");
@@ -8700,7 +9202,7 @@ function initializePlayerRegistrationReview() {
     openForEl.textContent = selected ? `Registration for: ${selected.name || "Unnamed tournament"}` : "";
     openForEl.classList.toggle("hidden", !selected);
     tournamentPicker.classList.toggle("hidden", tournaments.length === 0);
-    noTournamentsEl.classList.toggle("hidden", tournaments.length > 0);
+      noTournamentsEl.classList.toggle("hidden", tournaments.length > 0 || !remoteLoaded);
   }
 
   tournamentSelect.addEventListener("change", () => {
@@ -8751,6 +9253,8 @@ function initializePlayerRegistrationReview() {
   });
 
   window.__renderRegistrationSettings = renderRegistrationSettings;
+  window.__renderRegistrationRows = renderRegistrations;
+  window.__retryRegistrationRead = refreshRegistrations;
 
   function renderRegistrationCard(registration) {
     const id = String(registration.id ?? "");
@@ -8897,75 +9401,83 @@ function initializePlayerRegistrationReview() {
     return rows;
   }
 
-  async function recoverApprovedPlayers() {
+  // Step 1 of recovery: list every approved registration that is not yet imported, so
+  // the admin sees the whole list before anything is added. Nothing is skipped silently.
+  async function buildRecoveryChecklist() {
     const rows = await fetchApprovedRegistrations();
     if (!Array.isArray(db.players)) db.players = [];
+    const index = buildImportIndex();
+    const items = [];
+    let skippedInvalid = 0;
+    for (const row of rows) {
+      if (!row || typeof row !== "object") { skippedInvalid++; continue; }
+      const name = String(row.name || "").trim();
+      if (!name) { skippedInvalid++; continue; }
+      const role = recoveryRole(row.role);
+      if (!role) { skippedInvalid++; continue; }
+      if (isRegistrationImported(index, row)) continue; // matched strictly by registration id
+      items.push({
+        registration: row,
+        name,
+        role,
+        photo: safePhoto(row.photo),
+        nameExists: index.nameKeys.has(playerNameKey(name)),
+      });
+    }
+    return { items, skippedInvalid };
+  }
+
+  function renderRecoveryChecklist(items) {
+    recoveryChecklist.replaceChildren();
+    const fragment = document.createDocumentFragment();
+    items.forEach((item, position) => {
+      const inputId = `recovery-item-${position}`;
+      const label = document.createElement("label");
+      label.className = "item player-registration-card";
+      label.setAttribute("for", inputId);
+      label.innerHTML = `
+        <input type="checkbox" id="${inputId}" class="recovery-item-check" data-recovery-index="${position}" checked>
+        ${item.photo
+          ? `<img class="player-registration-photo" src="${esc(item.photo)}" alt="${esc(item.name)} photo">`
+          : `<div class="player-registration-photo player-registration-photo-empty" aria-label="No photo">🏏</div>`}
+        <div class="item-main">
+          <div class="item-title">${esc(item.name)}</div>
+          <div class="item-sub">${esc(item.role)}</div>
+          ${item.nameExists
+            ? `<p class="recovery-name-note" style="margin:4px 0 0;color:#B45309;font-size:.8rem;font-weight:600">Same name as an existing player</p>`
+            : ""}
+        </div>`;
+      fragment.appendChild(label);
+    });
+    recoveryChecklist.appendChild(fragment);
+  }
+
+  // Step 2: add the ticked registrations. Each registration becomes exactly one player.
+  async function applyRecoverySelection(selectedItems) {
     if (!Array.isArray(db.teams)) db.teams = [];
     else db.teams = db.teams.filter(team => team && typeof team === "object");
     if (!db.auction || typeof db.auction !== "object") db.auction = {};
     if (!Array.isArray(db.auction.soldPlayers)) db.auction.soldPlayers = [];
     if (!Array.isArray(db.auction.unsoldPlayers)) db.auction.unsoldPlayers = [];
 
-    const existingNames = new Set(db.players
-      .filter(player => player && typeof player === "object")
-      .map(player => String(player.name || "").trim().toLowerCase())
-      .filter(Boolean));
-    const restoredNames = [];
-    let skippedExisting = 0;
-    let skippedInvalid = 0;
-
-    for (const row of rows) {
-      if (!row || typeof row !== "object") {
-        skippedInvalid++;
-        continue;
-      }
-      const name = String(row.name || "").trim();
-      const nameKey = name.toLowerCase();
-      if (!name) {
-        skippedInvalid++;
-        continue;
-      }
-      if (existingNames.has(nameKey)) {
-        skippedExisting++;
-        continue;
-      }
-
-      const role = recoveryRole(row.role);
-      if (!role) {
-        skippedInvalid++;
-        continue;
-      }
-      const photo = safePhoto(row.photo);
-      const restoredPlayer = createPlayerRecord({
-        name,
-        role,
-        photo,
-        basePrice: 0,
-        team: "",
-        iconFor: "",
-        captainFor: "",
+    const addedNames = [];
+    for (const item of selectedItems) {
+      const regId = String(item.registration && item.registration.id != null
+        ? item.registration.id : "").trim();
+      if (!regId) continue;
+      // Never create the same registration twice.
+      if ((db.players || []).some(player => registrationIdOf(player) === regId)) continue;
+      const player = addRegistrationPlayer({
+        name: item.name, role: item.role, photo: item.photo, registrationId: regId,
       });
-      // Move the restored photo to Storage; drop the data URL only on success.
-      if (photo) {
-        try {
-          const { photoUrl, thumbUrl } = await uploadPlayerPhotoPair(restoredPlayer.id, photo);
-          restoredPlayer.photoUrl = photoUrl;
-          restoredPlayer.thumbUrl = thumbUrl || "";
-          restoredPlayer.photo = "";
-        } catch (error) {
-          console.error("Could not upload the recovered player's photo to storage.", error);
-          restoredPlayer.photo = photo;
-        }
-      }
-      existingNames.add(nameKey);
-      restoredNames.push(name);
+      if (item.photo) await uploadRegistrationPlayerPhoto(player, item.photo);
+      addedNames.push(item.name);
     }
-
-    if (restoredNames.length) {
+    if (addedNames.length) {
       saveDB(db);
       renderList("players", playerItem);
     }
-    return { restoredNames, skippedExisting, skippedInvalid };
+    return addedNames;
   }
 
   async function approveRegistration(registration) {
@@ -8979,25 +9491,13 @@ function initializePlayerRegistrationReview() {
     if (!photo) throw new Error("This registration has no usable photo. Edit it to add a photo before approving.");
     if (!sbClient) throw new Error("Supabase is unavailable. Check the connection and retry.");
 
-    if (!addedPlayers.has(id)) {
-      const existingPlayer = db.players.find(player => samePlayerName(player.name, name));
-      const player = existingPlayer || createPlayerRecord({
-        name, role, photo, basePrice: 0, team: "", iconFor: "", captainFor: "",
-      });
+    // A registration maps to exactly one player, matched strictly by registrationId.
+    // Two different people can share a name, so the name is never used to merge or skip.
+    const alreadyImported = (db.players || []).some(player => registrationIdOf(player) === id);
+    if (!addedPlayers.has(id) && !alreadyImported) {
+      const player = addRegistrationPlayer({ name, role, photo, registrationId: id });
       addedPlayers.set(id, player);
-      // Move the approved registration's photo to Storage; drop the data URL only on success.
-      if (!player.photoUrl) {
-        try {
-          const { photoUrl, thumbUrl } = await uploadPlayerPhotoPair(player.id, photo);
-          player.photoUrl = photoUrl;
-          player.thumbUrl = thumbUrl || "";
-          if (player.photo === photo) player.photo = "";
-        } catch (error) {
-          console.error("Could not upload the approved player's photo to storage.", error);
-          player.photo = photo;
-          showToast("The photo could not be uploaded. The original photo is still saved — retry with \"Move photos to storage\".");
-        }
-      }
+      await uploadRegistrationPlayerPhoto(player, photo);
     }
     saveDB(db);
     renderList("players", playerItem);
@@ -9172,41 +9672,75 @@ function initializePlayerRegistrationReview() {
     }
   });
 
+  const resetRecoveryPanel = () => {
+    recoveryResults.classList.add("hidden");
+    recoveryChecklist.replaceChildren();
+    recoveryNamesList.replaceChildren();
+    recoveryNamesList.classList.remove("hidden");
+    recoveryAdded?.classList.add("hidden");
+    recoveryWarning.classList.add("hidden");
+    recoveryItems = [];
+  };
+
   recoverApprovedButton?.addEventListener("click", async () => {
     if (reviewBusy) return;
     reviewBusy = true;
     updateControls();
     setMessage("");
-    recoveryResults.classList.add("hidden");
-    recoveryNamesList.replaceChildren();
-    recoveryWarning.classList.add("hidden");
+    resetRecoveryPanel();
     try {
-      const { restoredNames, skippedExisting, skippedInvalid } = await recoverApprovedPlayers();
-      if (restoredNames.length) {
-        const nameItems = document.createDocumentFragment();
-        restoredNames.forEach(name => {
-          const item = document.createElement("li");
-          item.textContent = name;
-          nameItems.appendChild(item);
-        });
-        recoveryNamesList.replaceChildren(nameItems);
+      // Step 1: show the checklist so nothing is added or skipped silently.
+      const { items, skippedInvalid } = await buildRecoveryChecklist();
+      recoveryItems = items;
+      if (!items.length) {
+        recoveryNamesList.appendChild(Object.assign(document.createElement("li"), { textContent: "None" }));
+        recoveryResults.classList.remove("hidden");
       } else {
-        const item = document.createElement("li");
-        item.textContent = "None";
-        recoveryNamesList.appendChild(item);
+        renderRecoveryChecklist(items);
+        recoveryResults.classList.remove("hidden");
       }
-      recoveryResults.classList.remove("hidden");
       if (skippedInvalid) {
         recoveryWarning.textContent =
           `Skipped ${skippedInvalid} approved record${skippedInvalid === 1 ? "" : "s"} with a missing name or unsupported role.`;
         recoveryWarning.classList.remove("hidden");
       }
-      setMessage(
-        `Restored ${restoredNames.length} players, skipped ${skippedExisting} that already exist`,
-        skippedInvalid ? "error" : "success"
-      );
+      setMessage(items.length
+        ? `${items.length} approved registration${items.length === 1 ? "" : "s"} ready to add.`
+        : "No approved registrations to add.", items.length ? "success" : "");
     } catch (error) {
-      setMessage(`Could not recover approved players: ${error.message || "Please retry."}`, "error");
+      setMessage(`Could not load approved registrations: ${error.message || "Please retry."}`, "error");
+    } finally {
+      reviewBusy = false;
+      updateControls();
+    }
+  });
+
+  recoveryCancelButton?.addEventListener("click", () => resetRecoveryPanel());
+
+  recoveryAddButton?.addEventListener("click", async () => {
+    if (reviewBusy) return;
+    const selected = [...recoveryChecklist.querySelectorAll(".recovery-item-check")]
+      .filter(cb => cb.checked)
+      .map(cb => recoveryItems[Number(cb.dataset.recoveryIndex)])
+      .filter(Boolean);
+    if (!selected.length) { setMessage("Tick at least one registration to add.", "error"); return; }
+    reviewBusy = true;
+    updateControls();
+    try {
+      const addedNames = await applyRecoverySelection(selected);
+      recoveryChecklist.replaceChildren();
+      recoveryNamesList.replaceChildren();
+      const nameItems = document.createDocumentFragment();
+      (addedNames.length ? addedNames : ["None"]).forEach(name => {
+        nameItems.appendChild(Object.assign(document.createElement("li"), { textContent: name }));
+      });
+      recoveryNamesList.appendChild(nameItems);
+      recoveryAdded?.classList.remove("hidden");
+      recoveryResults.classList.remove("hidden");
+      setMessage(`Added ${addedNames.length} player${addedNames.length === 1 ? "" : "s"}.`, "success");
+      recoveryItems = [];
+    } catch (error) {
+      setMessage(`Could not add approved players: ${error.message || "Please retry."}`, "error");
     } finally {
       reviewBusy = false;
       updateControls();
@@ -9457,6 +9991,9 @@ function renderMyTeamSection(ownerTeam, liveStatusOverride = null, prevRowIds = 
       frag.appendChild(myTeamPlayerElement(ownerTeam, squad[i], i, true));
     }
     myTeamPlayersEl.appendChild(frag);
+    // Newly sold players show the initials tile from the live state first; load the real
+    // photo afterwards as soon as the cached player data is available.
+    refreshMountedThumbnailsFromDB();
     return;
   }
   if (canAppend && squad.length === existingNodes.length) {
@@ -9499,8 +10036,19 @@ function paintUI() {
   window.__renderStandings?.();
   updateRequiredRunsTracker();
 
-  const ownerTeam = getOwnerTeam();
+  renderOwnerDetails();
+  renderList("teams", teamItem);
+  renderList("players", playerItem);
+  refreshMountedThumbnailsFromDB();
+  renderList("links", linkItem);
+  renderList("notes", noteItem, myNotes);
+  applyPermissions();
+  refreshAuctionLiveUI();
+  document.getElementById("year")?.replaceChildren(new Date().getFullYear());
+}
 
+function renderOwnerDetails() {
+  const ownerTeam = getOwnerTeam();
   const myTournView = ownerTeam
     ? { team: ownerTeam.name, captain: teamCaptainPlayer(ownerTeam)?.name || "Not Assigned", budget: ownerTeam.budget || 0,
         tournament: ownerTeam.tournament, auction: ownerTeam.auction }
@@ -9524,17 +10072,6 @@ function paintUI() {
       ? fmtPoints(getTeamSquadSource(ownerTeam).remaining)
       : "—";
   }
-  renderList("teams", teamItem);
-  renderList("players", playerItem);
-  renderMyTeamSection(getOwnerTeam());
-  refreshMountedThumbnailsFromDB();
-  renderList("links", linkItem);
-  renderList("notes", noteItem, myNotes);
-
-  applyPermissions();
-  refreshAuctionLiveUI();
-
-  document.getElementById("year")?.replaceChildren(new Date().getFullYear());
 }
 
 function initTeamsLiveSquadSync() {
@@ -9548,6 +10085,13 @@ function initTeamsLiveSquadSync() {
 
   const syncChip = document.getElementById("teams-live-sync-status");
   const toastEl = document.getElementById("teams-live-toast");
+  // Keep the shared "Updated <time>" footer stamp in step with the live row so the page
+  // visibly proves it is receiving live updates (app_state itself is not rewritten).
+  const stampLiveFooterTime = ts => {
+    if (!ts || readFailed || !remoteLoaded) return;
+    const label = document.getElementById("shared-data-status")?.firstElementChild;
+    if (label) label.textContent = `Updated ${new Date(ts).toLocaleString()} · `;
+  };
   const openedAt = Date.now();
   let firstStatus = true;
   let wasLive = isAuctionLive();
@@ -9640,12 +10184,16 @@ function initTeamsLiveSquadSync() {
     if (lastAppliedLiveRev >= 0 && !newer && !isNewAuction) return;
     lastAppliedLiveRev = Math.max(lastAppliedLiveRev, rev);
     lastAppliedLiveTs = Math.max(lastAppliedLiveTs, ts);
+    stampLiveFooterTime(ts);
 
     const liveNow = isAuctionLive();
     if (liveNow) processSaleToasts(status);
     firstStatus = false;
 
-    if (liveNow && status.squads && typeof status.squads === "object" && !Array.isArray(status.squads)) {
+    const hasLiveSquads = status.squads && typeof status.squads === "object" && !Array.isArray(status.squads);
+    // Repaint on the published squads OR on a sold event (whose broadcast merges the changed
+    // team's squad), so a sale always refreshes the live figures in place.
+    if (liveNow && (hasLiveSquads || status.lastEvent?.type === "sold")) {
       wasLive = true;
       if (teamsListEl) {
         const existingCards = teamsListEl.querySelectorAll(".item.has-squad[data-team-id]");
@@ -9692,6 +10240,9 @@ function initTeamsLiveSquadSync() {
 }
 
 async function boot() {
+  setDataControlsLocked(true);
+  showDataStatus();
+  appStateInitialSyncPromise = initRemoteDB();
   const localTournamentNormalization = normalizeTournaments();
 
   // 1) Paint instantly from localStorage for non-fixtures UI; matches.html waits for fresh app_state.
@@ -9710,15 +10261,17 @@ async function boot() {
   }, 2000);
 
   // 3) Load registrations alongside the shared snapshot using the shared client.
-  const registrationsPromise = initializePlayerRegistrationReview();
-  appStateInitialSyncPromise = initRemoteDB();
-  const [remoteOk] = await Promise.all([appStateInitialSyncPromise, registrationsPromise]);
+  Promise.resolve(initializePlayerRegistrationReview()).catch(error => console.warn("Registration list unavailable",error));
+  const remoteOk = await appStateInitialSyncPromise;
+  if (remoteOk && (document.getElementById("tournaments-list") || document.getElementById("registrations-section"))) {
+    try { await reconcileTournamentRegistrationState(sbClient); } catch (error) { console.warn(error); }
+  }
   clearTimeout(snapshotLoadingTimer);
   appStateSnapshotLoading = false;
-  tournamentRegistrationStateLoading = false;
+  tournamentRegistrationStateLoading = !remoteOk;
   const remoteTournamentNormalization = normalizeTournaments();
   if (session?.role === "admin" && remoteTournamentNormalization.changed) saveDB(db);
-  const shouldSyncPublicTournaments = session.role === "admin" &&
+  const shouldSyncPublicTournaments = remoteOk && session.role === "admin" &&
     (document.getElementById("tournaments-list") ||
       localTournamentNormalization.migrated || remoteTournamentNormalization.migrated);
   if (shouldSyncPublicTournaments) {
@@ -9744,7 +10297,7 @@ async function boot() {
   window.__renderLiveAuctionSquad?.();
 
   // Admin landing mid-auction → open the live stage once on page load
-  if (db.auction.live && session.role === "admin" && aoSoldBtn) openAuctionStage();
+  if (remoteLoaded && db.auction.live && session.role === "admin" && aoSoldBtn) openAuctionStage();
 }
 
 boot();

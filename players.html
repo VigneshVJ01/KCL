@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://oaznjrsrkrxnsvqdrsxb.supabase.co" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <noscript><link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet" /></noscript>
-  <link rel="stylesheet" href="styles.css?v=39" />
+  <link rel="stylesheet" href="styles.css?v=47" />
   <script>try{var __s=JSON.parse(localStorage.getItem("kclwind_session")||"null");if(!__s||__s.role!=="owner")document.documentElement.classList.add("no-owner-links")}catch(e){document.documentElement.classList.add("no-owner-links")}</script>
 </head>
 <body>
@@ -83,7 +83,13 @@
       </div>
       <p id="registration-message" class="registration-message" aria-live="polite"></p>
       <div id="approved-player-recovery-results" class="approved-player-recovery-results hidden" aria-live="polite">
-        <p>Restored players:</p>
+        <p id="approved-player-recovery-heading">Approved registrations not yet in Players</p>
+        <div id="approved-player-recovery-checklist" class="item-list"></div>
+        <div class="registration-review-actions">
+          <button type="button" class="btn btn-primary" id="add-selected-recovery">Add selected</button>
+          <button type="button" class="btn btn-cancel" id="cancel-recovery">Cancel</button>
+        </div>
+        <p id="approved-player-recovery-added" class="hidden">Added players:</p>
         <ul id="approved-player-recovery-names"></ul>
         <p id="approved-player-recovery-warning" class="approved-player-recovery-warning hidden"></p>
       </div>
@@ -159,7 +165,7 @@
     </div>
   </footer>
 
-  <script src="image-lightbox.js?v=2"></script>
-  <script src="app.js?v=42"></script>
+  <script src="image-lightbox.js?v=5"></script>
+  <script src="app.js?v=50"></script>
 </body>
 </html>

@@ -1748,15 +1748,27 @@ img:not(.player-photo-lightbox-image) { cursor: zoom-in; }
   .login-body .site-footer .container > :first-child { margin-top: 0; }
 }
 
-/* ============ APP TOAST ============ */
-.app-toast {
-  position: fixed; top: 56px; left: 50%; transform: translateX(-50%) translateY(-20px);
-  background: var(--ink); color: #fff; font-weight: 700; font-size: .9rem;
-  padding: 12px 22px; border-radius: 999px; box-shadow: 0 10px 30px rgba(0,0,0,.35);
-  opacity: 0; pointer-events: none; transition: opacity .25s, transform .25s;
-  z-index: 400; max-width: 90%; text-align: center;
+/* ============ APP TOAST (queued) ============ */
+.app-toast-container {
+  position: fixed; top: 0; left: 0; right: 0; display: flex; flex-direction: column;
+  align-items: center; gap: 8px; padding: 12px; pointer-events: none; z-index: 400;
 }
-.app-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+.app-toast {
+  position: relative; overflow: hidden; pointer-events: auto;
+  background: var(--ink); color: #fff; font-weight: 700; font-size: .9rem;
+  padding: 12px 22px 14px; border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,.35);
+  opacity: 0; transform: translateY(-20px) scale(.96); will-change: transform, opacity;
+  max-width: min(92vw, 540px); text-align: center;
+  transition: opacity 260ms cubic-bezier(.2,.9,.3,1.2), transform 260ms cubic-bezier(.2,.9,.3,1.2);
+}
+.app-toast.show { opacity: 1; transform: translateY(0) scale(1); }
+.app-toast.is-exiting { opacity: 0; transform: translateY(-14px) scale(.98); transition-duration: 120ms; }
+.app-toast-bar {
+  position: absolute; inset: auto 0 0; height: 2px; background: #f5c542;
+  transform-origin: left; animation: app-toast-countdown 3000ms linear forwards;
+}
+.app-toast.is-paused .app-toast-bar { animation-play-state: paused; }
+@keyframes app-toast-countdown { from { transform: scaleX(1); } to { transform: scaleX(0); } }
 
 /* Match result banner — attached to top of scorecard */
 .result-banner {
@@ -3049,6 +3061,8 @@ tr.rank-3 td, tr.rank-4 td { background: rgba(109,63,224,.08); }
   .auction-player-layer .player-photo-wrap { height:min(38vh,380px); width:min(100%,28.5vh,285px); }
 }
 @media (prefers-reduced-motion:reduce) {
+  .app-toast { transition-duration:120ms; will-change:auto; }
+  .app-toast-bar { animation:none; transform:scaleX(1); }
   #live-auction-toast.is-visible,.confetti-layer .confetti-piece,.squad-table tbody tr.row-new,
   #ao-team-picker:not(.hidden),.ao-unsold-confirm:not(.hidden) .ao-unsold-confirm-card { animation:auction-fade 120ms both; }
   .auction-player-layer .player-photo-wrap::before { animation:none !important; }
